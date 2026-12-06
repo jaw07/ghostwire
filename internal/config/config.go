@@ -2,6 +2,8 @@
 package config
 
 import (
+	"net"
+	"strconv"
 	"time"
 )
 
@@ -115,6 +117,52 @@ type DirectTransportConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	ListenPort int    `yaml:"listen_port,omitempty"`
 	ListenAddr string `yaml:"listen_addr,omitempty"`
+}
+
+// Default ports. Every node in a mesh shares one transport config, so peers
+// can derive each other's tunnel endpoint from an underlay address plus the
+// mesh-wide port.
+const (
+	// DefaultDirectPort is the WireGuard UDP port used by the direct
+	// (peer-to-peer) transport when none is configured.
+	DefaultDirectPort = 51820
+	// DefaultHTTPSTransportPort is the TCP port of the HTTPS transport
+	// listener when TransportListenAddr is unset.
+	DefaultHTTPSTransportPort = 8444
+)
+
+// UsesDirectUDP reports whether peers are reached over plain WireGuard UDP
+// (peer-to-peer, lowest latency) rather than the HTTPS-mimic TCP transport.
+func (t TransportConfig) UsesDirectUDP() bool {
+	switch t.Active {
+	case "https-mimic", "https":
+		return false
+	default: // "direct", "hybrid", "" and anything the tunnel treats as direct
+		return true
+	}
+}
+
+// DirectPort returns the mesh-wide WireGuard UDP port.
+func (t TransportConfig) DirectPort() int {
+	if t.Direct.ListenPort > 0 {
+		return t.Direct.ListenPort
+	}
+	return DefaultDirectPort
+}
+
+// PeerPort returns the port on which a peer's tunnel endpoint is reached for
+// the active transport: the WireGuard UDP port for direct/hybrid, otherwise
+// the HTTPS transport listener port.
+func (t TransportConfig) PeerPort() string {
+	if t.UsesDirectUDP() {
+		return strconv.Itoa(t.DirectPort())
+	}
+	if addr := t.HTTPS.TransportListenAddr; addr != "" {
+		if _, p, err := net.SplitHostPort(addr); err == nil && p != "" {
+			return p
+		}
+	}
+	return strconv.Itoa(DefaultHTTPSTransportPort)
 }
 
 // CanaryConfig configures the dead man's switch feature

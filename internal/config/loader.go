@@ -10,6 +10,44 @@ import (
 	"github.com/ghostwire/ghostwire/internal/keys"
 )
 
+// writeFileAtomic replaces path with data without ever leaving a truncated
+// file behind: it writes a temporary file in the same directory, syncs it,
+// and renames it over the target. The admin config holds the CA key and is
+// rewritten on every enrollment; an in-place write interrupted by a crash or
+// power loss would leave it undecryptable.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
 const (
 	// DefaultConfigDir is the default configuration directory
 	DefaultConfigDir = ".config/gw"
@@ -101,7 +139,7 @@ func (l *Loader) SaveConfigTo(path string, config *MeshConfig, passphrase string
 	}
 
 	// Write with restrictive permissions (owner read/write only)
-	if err := os.WriteFile(path, encrypted, 0600); err != nil {
+	if err := writeFileAtomic(path, encrypted, 0600); err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
 
@@ -144,7 +182,7 @@ func (l *Loader) SaveAdminConfigTo(path string, config *AdminConfig, passphrase 
 		return fmt.Errorf("encrypt admin config: %w", err)
 	}
 
-	if err := os.WriteFile(path, encrypted, 0600); err != nil {
+	if err := writeFileAtomic(path, encrypted, 0600); err != nil {
 		return fmt.Errorf("write admin config file: %w", err)
 	}
 

@@ -32,9 +32,22 @@ type Enforcer struct {
 	localRoles []string
 	localComp  string
 
-	// Peer information cache
+	// Peer information cache. peerByIP indexes the same records by mesh IP for
+	// the per-packet lookup; when two node IDs claim one IP the first one
+	// registered keeps it, so a later claimant cannot take over an address
+	// (and lookups are deterministic).
 	peerInfo   map[string]*PeerInfo
+	peerByIP   map[netip.Addr]*PeerInfo
 	peerInfoMu sync.RWMutex
+
+	// Verdict cache for the data path. A verdict is a pure function of the
+	// flow key, the registered peers and the loaded policies, so it is cached
+	// per flow and dropped whenever peers or policies change. This keeps a
+	// steady flow (video, telemetry) off the rule/CEL evaluation path.
+	flowMu    sync.RWMutex
+	flows     map[flowKey]PacketVerdict
+	flowsAt   cacheStamp    // state the cached verdicts were computed against
+	peerEpoch atomic.Uint64 // bumped on every peer registration/removal
 
 	// Statistics
 	stats Stats
@@ -43,6 +56,25 @@ type Enforcer struct {
 	logDenied bool
 	onDeny    func(*Request, *Decision)
 }
+
+// flowKey identifies a flow for the verdict cache.
+type flowKey struct {
+	ingress  bool
+	src, dst netip.Addr
+	proto    uint8
+	dstPort  uint16
+}
+
+// cacheStamp captures the inputs a verdict depends on besides the flow key:
+// the loaded policy set and the registered peers.
+type cacheStamp struct {
+	policyGen uint64
+	peerEpoch uint64
+}
+
+// maxCachedFlows bounds the verdict cache; when it fills (e.g. a port scan)
+// the cache is simply dropped and rebuilt.
+const maxCachedFlows = 8192
 
 // PeerInfo caches information about a peer for policy evaluation
 type PeerInfo struct {
@@ -61,6 +93,8 @@ func NewEnforcer(engine *Engine, localID string, localRoles []string, localComp 
 		localRoles: localRoles,
 		localComp:  localComp,
 		peerInfo:   make(map[string]*PeerInfo),
+		peerByIP:   make(map[netip.Addr]*PeerInfo),
+		flows:      make(map[flowKey]PacketVerdict),
 		logDenied:  true,
 	}
 }
@@ -73,29 +107,34 @@ func (e *Enforcer) SetOnDeny(fn func(*Request, *Decision)) {
 // RegisterPeer adds or updates peer information
 func (e *Enforcer) RegisterPeer(info *PeerInfo) {
 	e.peerInfoMu.Lock()
-	defer e.peerInfoMu.Unlock()
 	info.LastUpdated = time.Now()
+	if old := e.peerInfo[info.NodeID]; old != nil && e.peerByIP[old.MeshIP] == old {
+		delete(e.peerByIP, old.MeshIP)
+	}
 	e.peerInfo[info.NodeID] = info
+	if _, taken := e.peerByIP[info.MeshIP]; !taken && info.MeshIP.IsValid() {
+		e.peerByIP[info.MeshIP] = info
+	}
+	e.peerInfoMu.Unlock()
+	e.peerEpoch.Add(1)
 }
 
 // RemovePeer removes a peer
 func (e *Enforcer) RemovePeer(nodeID string) {
 	e.peerInfoMu.Lock()
-	defer e.peerInfoMu.Unlock()
+	if old := e.peerInfo[nodeID]; old != nil && e.peerByIP[old.MeshIP] == old {
+		delete(e.peerByIP, old.MeshIP)
+	}
 	delete(e.peerInfo, nodeID)
+	e.peerInfoMu.Unlock()
+	e.peerEpoch.Add(1)
 }
 
 // GetPeerByIP looks up a peer by mesh IP
 func (e *Enforcer) GetPeerByIP(ip netip.Addr) *PeerInfo {
 	e.peerInfoMu.RLock()
 	defer e.peerInfoMu.RUnlock()
-
-	for _, info := range e.peerInfo {
-		if info.MeshIP == ip {
-			return info
-		}
-	}
-	return nil
+	return e.peerByIP[ip]
 }
 
 // CheckPacket evaluates a packet against policies
@@ -129,6 +168,27 @@ func (e *Enforcer) CheckPacket(packet []byte, direction string) PacketVerdict {
 	ihl := int(packet[0]&0x0F) * 4
 	if (protocol == 6 || protocol == 17) && len(packet) >= ihl+4 {
 		dstPort = binary.BigEndian.Uint16(packet[ihl+2 : ihl+4])
+	}
+
+	// Fast path: a flow whose verdict is already known skips rule and CEL
+	// evaluation entirely. Denials are reported through onDeny only when the
+	// verdict is first computed, so a denied flow logs once rather than once
+	// per packet on the data path.
+	key := flowKey{ingress: direction != "egress", src: srcIP, dst: dstIP, proto: protocol, dstPort: dstPort}
+	// The stamp is read before evaluating, so a verdict computed while peers
+	// or policies were changing is stored under the old stamp and never served.
+	stamp := cacheStamp{policyGen: e.engine.Generation(), peerEpoch: e.peerEpoch.Load()}
+	e.flowMu.RLock()
+	verdict, cached := e.flows[key]
+	cached = cached && e.flowsAt == stamp
+	e.flowMu.RUnlock()
+	if cached {
+		if verdict == VerdictAllow {
+			atomic.AddUint64(&e.stats.Allowed, 1)
+		} else {
+			atomic.AddUint64(&e.stats.Denied, 1)
+		}
+		return verdict
 	}
 
 	// Build request
@@ -173,7 +233,27 @@ func (e *Enforcer) CheckPacket(packet []byte, direction string) PacketVerdict {
 	// Evaluate policy
 	decision := e.engine.Evaluate(req)
 
+	verdict = VerdictDrop
 	if decision.Effect == EffectAllow {
+		verdict = VerdictAllow
+	}
+
+	e.flowMu.Lock()
+	switch {
+	case e.flowsAt == stamp:
+		if len(e.flows) >= maxCachedFlows {
+			e.flows = make(map[flowKey]PacketVerdict)
+		}
+		e.flows[key] = verdict
+	case stamp.policyGen >= e.flowsAt.policyGen && stamp.peerEpoch >= e.flowsAt.peerEpoch:
+		// Our view is newer than the cache: start a fresh one.
+		e.flows = map[flowKey]PacketVerdict{key: verdict}
+		e.flowsAt = stamp
+	}
+	// Otherwise the cache already moved past our (stale) view: don't store.
+	e.flowMu.Unlock()
+
+	if verdict == VerdictAllow {
 		atomic.AddUint64(&e.stats.Allowed, 1)
 		return VerdictAllow
 	}

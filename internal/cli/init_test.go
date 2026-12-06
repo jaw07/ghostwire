@@ -20,7 +20,7 @@ func TestInitializeMeshRoundTrip(t *testing.T) {
 
 	err := initializeMesh(
 		"test-mesh", dir, "10.42.0.0/16", "admin-1",
-		"vpn.example.com", ":8443", "gw.example.com:443", pass,
+		"vpn.example.com", ":8443", "gw.example.com:443", "https-mimic", 51820, pass,
 	)
 	if err != nil {
 		t.Fatalf("initializeMesh: %v", err)
@@ -93,7 +93,7 @@ func TestInitializeMeshRoundTrip(t *testing.T) {
 }
 
 func TestInitializeMeshRejectsBadSubnet(t *testing.T) {
-	if err := initializeMesh("m", t.TempDir(), "not-a-cidr", "n", "", ":8443", "", "pass"); err == nil {
+	if err := initializeMesh("m", t.TempDir(), "not-a-cidr", "n", "", ":8443", "", "https-mimic", 51820, "pass"); err == nil {
 		t.Error("initializeMesh should reject an invalid subnet")
 	}
 }
@@ -109,4 +109,24 @@ func parseCertPEM(t *testing.T, pemStr string) *x509.Certificate {
 		t.Fatalf("parse certificate: %v", err)
 	}
 	return cert
+}
+
+// A mesh initialized for the direct transport records the mode and the
+// mesh-wide WireGuard UDP port, which is what every joining node inherits.
+func TestInitializeMeshDirectTransport(t *testing.T) {
+	dir := t.TempDir()
+	const pass = "correct horse battery staple"
+	if err := initializeMesh("p2p", dir, "10.42.0.0/16", "admin-1", "", ":8443", "", "direct", 51999, pass); err != nil {
+		t.Fatalf("initializeMesh: %v", err)
+	}
+	cfg, err := config.NewLoader(dir).LoadAdminConfig(pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Transport.Active != "direct" {
+		t.Errorf("Active = %q, want direct", cfg.Transport.Active)
+	}
+	if got := cfg.Transport.PeerPort(); got != "51999" {
+		t.Errorf("PeerPort = %q, want 51999", got)
+	}
 }

@@ -4,7 +4,9 @@ package policy
 import (
 	"fmt"
 	"net/netip"
+	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/cel-go/cel"
 )
@@ -136,6 +138,10 @@ type Decision struct {
 
 // Engine evaluates access control policies
 type Engine struct {
+	// gen is bumped whenever the policy set changes, so callers that cache
+	// decisions (the packet enforcer) can tell their cache is stale.
+	gen atomic.Uint64
+
 	mu       sync.RWMutex
 	policies *PolicySet
 	celEnv   *cel.Env
@@ -194,7 +200,14 @@ func (e *Engine) LoadPolicies(ps *PolicySet) error {
 	sortRules(ps.Rules)
 
 	e.policies = ps
+	e.gen.Add(1)
 	return nil
+}
+
+// Generation returns a counter that changes whenever the loaded policy set
+// changes.
+func (e *Engine) Generation() uint64 {
+	return e.gen.Load()
 }
 
 // Evaluate checks a request against loaded policies
@@ -406,15 +419,13 @@ func (e *Engine) evaluateCondition(rule *Rule, req *Request) bool {
 	return ok && result
 }
 
-// sortRules sorts rules by priority (descending)
+// sortRules sorts rules by priority (descending). The sort is stable: rules
+// of equal priority keep the order the policy author wrote them in, which
+// matters because the first matching rule wins.
 func sortRules(rules []*Rule) {
-	for i := 0; i < len(rules)-1; i++ {
-		for j := i + 1; j < len(rules); j++ {
-			if rules[j].Priority > rules[i].Priority {
-				rules[i], rules[j] = rules[j], rules[i]
-			}
-		}
-	}
+	sort.SliceStable(rules, func(i, j int) bool {
+		return rules[i].Priority > rules[j].Priority
+	})
 }
 
 // DefaultPolicies returns a basic default-deny policy set

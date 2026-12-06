@@ -888,30 +888,24 @@ func TestBroadcastChat(t *testing.T) {
 	payload := []byte(`{"text":"hello mesh"}`)
 	g.BroadcastPayload(MsgChat, payload) // should not panic
 
-	// Test that handleCustomBroadcast re-queues for further propagation
-	msg := &Message{
+	// A received payload message is handed to the handler but not re-queued:
+	// the broadcast queue only carries member records, so queuing it would
+	// propagate nothing and delay membership updates.
+	var got *Message
+	g.SetCustomHandler(func(msgType MessageType, from string, p []byte) {
+		got = &Message{Type: msgType, From: from, Payload: json.RawMessage(p)}
+	})
+	g.handleCustomBroadcast(&Message{
 		Type:    MsgChat,
 		From:    "node2",
 		Payload: json.RawMessage(payload),
-	}
-	g.handleCustomBroadcast(msg)
+	})
 
-	msgs := g.getBroadcasts(10)
-	if len(msgs) != 1 {
-		t.Fatalf("getBroadcasts returned %d messages, want 1", len(msgs))
+	if got == nil || got.Type != MsgChat || got.From != "node2" || string(got.Payload) != string(payload) {
+		t.Fatalf("handler received %+v", got)
 	}
-
-	got := msgs[0]
-	if got.Type != MsgChat {
-		t.Fatalf("msg.Type = %v, want MsgChat (%v)", got.Type, MsgChat)
-	}
-
-	var parsed map[string]string
-	if err := json.Unmarshal(got.Payload, &parsed); err != nil {
-		t.Fatalf("failed to unmarshal payload: %v", err)
-	}
-	if parsed["text"] != "hello mesh" {
-		t.Fatalf("payload text = %q, want %q", parsed["text"], "hello mesh")
+	if msgs := g.getBroadcasts(10); len(msgs) != 0 {
+		t.Fatalf("payload message was queued for rebroadcast (%d items)", len(msgs))
 	}
 }
 

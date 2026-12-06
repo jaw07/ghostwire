@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -451,11 +452,9 @@ func TestHandleEnroll_TokenMaxUsesEnforced(t *testing.T) {
 	ts := newTestSetup(t, 2)
 
 	// First two enrollments should succeed.
+	// Each uses its own node name: a multi-use token enrolls distinct nodes.
 	for i := 0; i < 2; i++ {
-		body := makeEnrollBody(t, ts.tokenStr)
-		req := httptest.NewRequest(http.MethodPost, "/enroll", bytes.NewReader(body))
-		rec := httptest.NewRecorder()
-		ts.server.handleEnroll(rec, req)
+		rec, _ := enrollAs(t, ts.server, ts.tokenStr, fmt.Sprintf("test-node-%d", i))
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("enrollment %d: expected 200, got %d; body: %s", i+1, rec.Code, rec.Body.String())

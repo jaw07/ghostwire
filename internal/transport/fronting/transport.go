@@ -6,7 +6,10 @@ package fronting
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -194,13 +197,16 @@ func (fc *frontedConn) upgrade(ctx context.Context) error {
 }
 
 func (fc *frontedConn) computeAuth() []byte {
-	// Simple timestamp-based auth
-	ts := time.Now().Unix()
-	auth := make([]byte, 16)
-	for i := 0; i < 16 && i < len(fc.cfg.MeshSecret); i++ {
-		auth[i] = fc.cfg.MeshSecret[i] ^ byte(ts>>(i%8))
-	}
-	return auth
+	// Timestamp-keyed MAC. The secret itself must never be derivable from
+	// this value: it travels in a header the CDN reads in the clear. (The
+	// previous construction XORed the secret with timestamp bytes, which
+	// anyone seeing the header could undo.)
+	var msg [8]byte
+	binary.BigEndian.PutUint64(msg[:], uint64(time.Now().Unix()/30))
+	mac := hmac.New(sha256.New, fc.cfg.MeshSecret)
+	mac.Write([]byte("ghostwire-fronting-auth-v1"))
+	mac.Write(msg[:])
+	return mac.Sum(nil)[:16]
 }
 
 func (fc *frontedConn) Read(b []byte) (int, error) {

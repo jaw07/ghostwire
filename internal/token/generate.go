@@ -64,6 +64,28 @@ func (g *Generator) Generate(opts *GeneratorOptions) (string, *Token, error) {
 		opts.MaxUses = DefaultMaxUses
 	}
 
+	// The wire format stores the use count in 16 bits and every string and
+	// the role count behind a one-byte length. Reject anything that would be
+	// silently truncated: a wrapped use count (65536 -> 0) or a cut-off role
+	// would be signed as something other than what the admin asked for.
+	if opts.MaxUses < 0 || opts.MaxUses > 65535 {
+		return "", nil, fmt.Errorf("max uses must be between 0 and 65535, got %d", opts.MaxUses)
+	}
+	if len(opts.Roles) > 255 {
+		return "", nil, fmt.Errorf("too many roles: %d", len(opts.Roles))
+	}
+	for _, role := range opts.Roles {
+		if len(role) > 255 {
+			return "", nil, fmt.Errorf("role name too long: %d bytes", len(role))
+		}
+	}
+	if len(opts.Compartment) > 255 {
+		return "", nil, fmt.Errorf("compartment too long: %d bytes", len(opts.Compartment))
+	}
+	if len(opts.SuggestedName) > 255 {
+		return "", nil, fmt.Errorf("suggested name too long: %d bytes", len(opts.SuggestedName))
+	}
+
 	// Generate random token ID
 	tokenID, err := GenerateTokenID()
 	if err != nil {

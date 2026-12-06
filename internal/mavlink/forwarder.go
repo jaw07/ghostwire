@@ -41,9 +41,48 @@ type link struct {
 	// listener is a TCP listener or UDP conn, depending on protocol.
 	tcpListener net.Listener
 	udpConn     *net.UDPConn
+	udpTarget   net.Conn
+
+	// conns holds the live TCP connections (both sides) so stop can close
+	// them; closing only the listener left stop waiting on idle connections.
+	connsMu sync.Mutex
+	conns   map[net.Conn]struct{}
 
 	done chan struct{}
 	wg   sync.WaitGroup
+}
+
+const (
+	// dialTimeout bounds how long a link waits to reach its target.
+	dialTimeout = 10 * time.Second
+	// udpSocketBuffer is requested for UDP link sockets. Video arrives in
+	// bursts (a keyframe is many datagrams back to back); the OS default
+	// buffer drops part of a burst if the forwarding goroutine is briefly
+	// descheduled. The kernel may clamp this to its configured maximum.
+	udpSocketBuffer = 4 << 20
+)
+
+// track registers a live connection; it reports false (and the caller must
+// close the connection) if the link is already stopping.
+func (l *link) track(c net.Conn) bool {
+	l.connsMu.Lock()
+	defer l.connsMu.Unlock()
+	select {
+	case <-l.done:
+		return false
+	default:
+	}
+	if l.conns == nil {
+		l.conns = make(map[net.Conn]struct{})
+	}
+	l.conns[c] = struct{}{}
+	return true
+}
+
+func (l *link) untrack(c net.Conn) {
+	l.connsMu.Lock()
+	delete(l.conns, c)
+	l.connsMu.Unlock()
 }
 
 func (l *link) info() LinkInfo {
@@ -70,12 +109,21 @@ func (l *link) info() LinkInfo {
 }
 
 func (l *link) stop() {
+	l.connsMu.Lock()
 	close(l.done)
+	for c := range l.conns {
+		c.Close()
+	}
+	l.connsMu.Unlock()
+
 	if l.tcpListener != nil {
 		l.tcpListener.Close()
 	}
 	if l.udpConn != nil {
 		l.udpConn.Close()
+	}
+	if l.udpTarget != nil {
+		l.udpTarget.Close()
 	}
 	l.wg.Wait()
 }
@@ -231,11 +279,21 @@ func (f *Forwarder) tcpHandleConn(l *link, clientConn net.Conn) {
 	defer clientConn.Close()
 	defer l.activeConns.Add(-1)
 
-	targetConn, err := net.Dial("tcp", l.cfg.TargetAddr)
+	if !l.track(clientConn) {
+		return
+	}
+	defer l.untrack(clientConn)
+
+	targetConn, err := net.DialTimeout("tcp", l.cfg.TargetAddr, dialTimeout)
 	if err != nil {
 		return
 	}
 	defer targetConn.Close()
+
+	if !l.track(targetConn) {
+		return
+	}
+	defer l.untrack(targetConn)
 
 	done := make(chan struct{})
 
@@ -272,7 +330,24 @@ func (f *Forwarder) startUDP(l *link) error {
 	if err != nil {
 		return fmt.Errorf("forwarder: udp listen: %w", err)
 	}
+	// Reach the target before reporting success, so a bad target address is
+	// an error from CreateLink rather than a link that silently forwards nothing.
+	targetConn, err := net.DialTimeout("udp", l.cfg.TargetAddr, dialTimeout)
+	if err != nil {
+		conn.Close()
+		return fmt.Errorf("forwarder: udp target: %w", err)
+	}
+
+	// Best effort: larger buffers absorb video bursts.
+	conn.SetReadBuffer(udpSocketBuffer)
+	conn.SetWriteBuffer(udpSocketBuffer)
+	if uc, ok := targetConn.(*net.UDPConn); ok {
+		uc.SetReadBuffer(udpSocketBuffer)
+		uc.SetWriteBuffer(udpSocketBuffer)
+	}
+
 	l.udpConn = conn
+	l.udpTarget = targetConn
 	l.cfg.ListenAddr = conn.LocalAddr().String()
 
 	l.wg.Add(1)
@@ -283,11 +358,7 @@ func (f *Forwarder) startUDP(l *link) error {
 func (f *Forwarder) udpLoop(l *link) {
 	defer l.wg.Done()
 
-	// Dial the target once.
-	targetConn, err := net.Dial("udp", l.cfg.TargetAddr)
-	if err != nil {
-		return
-	}
+	targetConn := l.udpTarget
 	defer targetConn.Close()
 
 	var (

@@ -242,30 +242,9 @@ func (s *EnrollmentServer) handleEnroll(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Check and update token usage under lock
-	s.configMu.Lock()
-
-	tokenUsed := false
-	for i := range s.adminConfig.EnrollmentTokens {
-		if s.adminConfig.EnrollmentTokens[i].TokenID == hex.EncodeToString(tok.ID[:]) {
-			stored := &s.adminConfig.EnrollmentTokens[i]
-			if stored.MaxUses > 0 && stored.UsedCount >= stored.MaxUses {
-				s.configMu.Unlock()
-				s.writeError(w, http.StatusUnauthorized, "token_exhausted", "Token usage limit reached")
-				return
-			}
-			stored.UsedCount++
-			tokenUsed = true
-			break
-		}
-	}
-	if !tokenUsed {
-		s.configMu.Unlock()
-		s.writeError(w, http.StatusUnauthorized, "token_not_found", "Token not found in admin config")
-		return
-	}
-
-	// Determine node name
+	// Determine and validate the node name before touching any state. The name
+	// is client-controlled and ends up in the certificate, the admin config,
+	// peer lists and terminal output.
 	nodeName := req.NodeName
 	if nodeName == "" && tok.SuggestedName != "" {
 		nodeName = tok.SuggestedName
@@ -273,10 +252,77 @@ func (s *EnrollmentServer) handleEnroll(w http.ResponseWriter, r *http.Request) 
 	if nodeName == "" {
 		nodeName = fmt.Sprintf("node-%s", hex.EncodeToString(tok.ID[:4]))
 	}
+	if !validNodeName(nodeName) {
+		s.writeError(w, http.StatusBadRequest, "invalid_node_name",
+			"Node name must be 1-63 characters of letters, digits, '.', '_' or '-'")
+		return
+	}
+
+	// Check and update token usage under lock
+	s.configMu.Lock()
+
+	var stored *config.StoredToken
+	for i := range s.adminConfig.EnrollmentTokens {
+		if s.adminConfig.EnrollmentTokens[i].TokenID == hex.EncodeToString(tok.ID[:]) {
+			stored = &s.adminConfig.EnrollmentTokens[i]
+			break
+		}
+	}
+	if stored == nil {
+		s.configMu.Unlock()
+		s.writeError(w, http.StatusUnauthorized, "token_not_found", "Token not found in admin config")
+		return
+	}
+	if stored.MaxUses > 0 && stored.UsedCount >= stored.MaxUses {
+		s.configMu.Unlock()
+		s.writeError(w, http.StatusUnauthorized, "token_exhausted", "Token usage limit reached")
+		return
+	}
+
+	// A node name identifies a mesh identity: allocateIP hands an existing name
+	// its existing address back. Without this check any token holder could
+	// request another node's name (including the admin's) and be issued a
+	// certificate for that node's ID and mesh IP. The admin's own name is never
+	// re-issuable; an existing peer's name is re-issuable only with a token the
+	// admin minted for exactly that name (the re-enrollment path after a
+	// certificate has expired).
+	existingPeer := -1
+	for i := range s.adminConfig.Peers {
+		if s.adminConfig.Peers[i].NodeID == nodeName {
+			existingPeer = i
+			break
+		}
+	}
+	_, nameAllocated := s.adminConfig.IPAllocator.Allocated[nodeName]
+	if nodeName == s.adminConfig.NodeID ||
+		((existingPeer >= 0 || nameAllocated) && tok.SuggestedName != nodeName) {
+		s.configMu.Unlock()
+		s.writeError(w, http.StatusConflict, "node_name_taken",
+			"Node name is already in use; choose another name or ask the admin for a token issued for this name")
+		return
+	}
+
+	stored.UsedCount++
+
+	// Everything below mutates the in-memory admin config. If a later step
+	// fails the enrollment is refused, so undo those mutations: otherwise a
+	// failed attempt would burn a token use and leave a peer/IP behind for a
+	// node that never received a certificate.
+	prevPeers := append([]config.PeerConfig(nil), s.adminConfig.Peers...)
+	prevNextIP := s.adminConfig.IPAllocator.NextIP
+	rollback := func() {
+		stored.UsedCount--
+		s.adminConfig.Peers = prevPeers
+		s.adminConfig.IPAllocator.NextIP = prevNextIP
+		if !nameAllocated {
+			delete(s.adminConfig.IPAllocator.Allocated, nodeName)
+		}
+	}
 
 	// Allocate IP address
 	assignedIP, err := s.allocateIP(nodeName)
 	if err != nil {
+		rollback()
 		s.configMu.Unlock()
 		s.writeError(w, http.StatusInternalServerError, "ip_allocation_failed", err.Error())
 		return
@@ -299,6 +345,7 @@ func (s *EnrollmentServer) handleEnroll(w http.ResponseWriter, r *http.Request) 
 
 	cert, _, err := s.ca.IssueCertificate(certReq)
 	if err != nil {
+		rollback()
 		s.configMu.Unlock()
 		s.writeError(w, http.StatusInternalServerError, "cert_issue_failed", err.Error())
 		return
@@ -312,7 +359,13 @@ func (s *EnrollmentServer) handleEnroll(w http.ResponseWriter, r *http.Request) 
 		Endpoints: []string{}, // New node doesn't have known endpoints yet
 		Roles:     tok.AllowedRoles,
 	}
-	s.adminConfig.Peers = append(s.adminConfig.Peers, newPeer)
+	if existingPeer >= 0 {
+		// Re-enrollment: replace the old entry (new WireGuard key) rather than
+		// leaving two peers claiming the same node ID and mesh IP.
+		s.adminConfig.Peers[existingPeer] = newPeer
+	} else {
+		s.adminConfig.Peers = append(s.adminConfig.Peers, newPeer)
+	}
 
 	// Build peer list for the new node (include admin and other peers)
 	peers := s.buildPeerList(nodeName)
@@ -345,6 +398,9 @@ func (s *EnrollmentServer) handleEnroll(w http.ResponseWriter, r *http.Request) 
 	if s.saveConfig != nil {
 		saveErr = s.saveConfig(s.adminConfig)
 	}
+	if saveErr != nil {
+		rollback()
+	}
 	s.configMu.Unlock()
 
 	if saveErr != nil {
@@ -355,6 +411,24 @@ func (s *EnrollmentServer) handleEnroll(w http.ResponseWriter, r *http.Request) 
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
+}
+
+// validNodeName reports whether name is acceptable as a node ID: 1-63
+// characters drawn from letters, digits, '.', '_' and '-'.
+func validNodeName(name string) bool {
+	if len(name) == 0 || len(name) > 63 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // CreateToken generates a new enrollment token against the live, in-memory
@@ -528,6 +602,12 @@ func (s *EnrollmentServer) getAdminEndpoints() []string {
 	// from the local listen address.
 	if s.adminConfig.Transport.HTTPS.AdvertiseEndpoint != "" {
 		return []string{s.adminConfig.Transport.HTTPS.AdvertiseEndpoint}
+	}
+	// Direct/hybrid: peers reach the admin on the mesh-wide WireGuard UDP
+	// port. The host is left empty; the joining node fills in the address it
+	// enrolled through.
+	if s.adminConfig.Transport.UsesDirectUDP() {
+		return []string{":" + s.adminConfig.Transport.PeerPort()}
 	}
 	// Return the transport listener address (for WireGuard tunnel connections),
 	// not the enrollment server address
