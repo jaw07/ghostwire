@@ -42,8 +42,9 @@ import (
 
 func newUpCmd() *cobra.Command {
 	var (
-		foreground bool
-		configDir  string
+		foreground  bool
+		configDir   string
+		advertiseIP string
 	)
 
 	cmd := &cobra.Command{
@@ -55,6 +56,15 @@ and establish connections to configured peers.
 By default, the daemon runs in the background. Use --foreground
 to run in the foreground (useful for systemd or containers).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if advertiseIP == "" {
+				advertiseIP = os.Getenv("GHOSTWIRE_ADVERTISE_IP")
+			}
+			if advertiseIP != "" {
+				if net.ParseIP(advertiseIP) == nil {
+					return fmt.Errorf("invalid --advertise-ip %q: must be an IP address", advertiseIP)
+				}
+				advertiseIPOverride = advertiseIP
+			}
 			return startDaemon(configDir, foreground)
 		},
 	}
@@ -62,9 +72,16 @@ to run in the foreground (useful for systemd or containers).`,
 	cmd.Flags().BoolVarP(&foreground, "foreground", "f", false,
 		"run in foreground (don't daemonize)")
 	cmd.Flags().StringVarP(&configDir, "config", "c", "", "config directory (default: ~/.config/gw)")
+	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "",
+		"underlay IP other nodes should use to reach this node (default: auto-detect; env GHOSTWIRE_ADVERTISE_IP). "+
+			"Set it on a VPS behind 1:1 NAT (public IP) or when the mesh runs over an overlay such as Cloudflare Mesh or a VPN (that overlay's IP)")
 
 	return cmd
 }
+
+// advertiseIPOverride, when set, replaces the auto-detected underlay address
+// that this node advertises to peers.
+var advertiseIPOverride string
 
 func startDaemon(configDir string, foreground bool) error {
 	// Set default config directory
@@ -380,6 +397,9 @@ func startDaemon(configDir string, foreground bool) error {
 		if msgType == gossip.MsgChat {
 			var msg chat.ChatMessage
 			if json.Unmarshal(payload, &msg) == nil {
+				// The sender is the gossip-level origin, not whatever name
+				// the payload claims.
+				msg.Sender = from
 				chatService.Receive(msg)
 			}
 		}
@@ -425,15 +445,10 @@ func startDaemon(configDir string, foreground bool) error {
 	fmt.Println("  MAVLink forwarder initialized")
 
 	// Transport port used when rewriting gossip-advertised endpoints (which
-	// carry the gossip port) into WireGuard transport endpoints. Derived from
-	// config so it tracks a non-default TransportListenAddr instead of a
-	// hardcoded ":8444".
-	transportPort := "8444"
-	if a := meshConfig.Transport.HTTPS.TransportListenAddr; a != "" {
-		if _, p, err := net.SplitHostPort(a); err == nil && p != "" {
-			transportPort = p
-		}
-	}
+	// carry the gossip port) into WireGuard tunnel endpoints: the mesh-wide
+	// WireGuard UDP port for direct/hybrid, the HTTPS transport listener port
+	// otherwise.
+	transportPort := meshConfig.Transport.PeerPort()
 
 	// Initialize policy engine + enforcer before wiring gossip callbacks, so
 	// gossip-discovered peers can be registered with the enforcer as they join.
@@ -481,7 +496,9 @@ func startDaemon(configDir string, foreground bool) error {
 			}
 			// Register the new peer's WG public key for knock auth + WireGuard
 			if m.PublicKey != "" && m.NodeID != meshConfig.NodeID {
-				if keyBytes, err := base64.StdEncoding.DecodeString(m.PublicKey); err == nil {
+				// A WireGuard key is exactly 32 bytes; anything else from gossip
+				// would be silently truncated or zero-padded into a different key.
+				if keyBytes, err := base64.StdEncoding.DecodeString(m.PublicKey); err == nil && len(keyBytes) == 32 {
 					dev.RegisterKnockPeer(keyBytes)
 					// Also add as a WireGuard peer if not already known
 					if _, exists := dev.GetPeer(m.NodeID); !exists {
@@ -554,9 +571,8 @@ func startDaemon(configDir string, foreground bool) error {
 						// Find admin endpoint from peers
 						for _, peer := range meshConfig.Peers {
 							for _, role := range peer.Roles {
-								if role == "admin" && len(peer.Endpoints) > 0 {
+								if role == "admin" && len(peer.Endpoints) > 0 && renewalCfg.AdminEndpoint == "" {
 									renewalCfg.AdminEndpoint = "https://" + peer.Endpoints[0]
-									break
 								}
 							}
 						}
@@ -929,6 +945,9 @@ func (p policyFilter) Allow(packet []byte, direction string) bool {
 // then became the gossip advertise IP and a TLS cert SAN, breaking mesh
 // formation. Private addresses (the typical mesh underlay) are preferred.
 func detectOutboundIP() string {
+	if advertiseIPOverride != "" {
+		return advertiseIPOverride
+	}
 	ifaces, err := net.Interfaces()
 	if err == nil {
 		var candidate string

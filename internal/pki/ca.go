@@ -150,12 +150,21 @@ func LoadCertificateAuthority(certPEM, keyPEM []byte) (*CertificateAuthority, er
 			return nil, fmt.Errorf("private key must be Ed25519")
 		}
 
+		// A key that does not belong to this certificate would load fine and
+		// then sign certificates no joining node can verify.
+		if pub, ok := edKey.Public().(ed25519.PublicKey); !ok || !pub.Equal(edPub) {
+			return nil, fmt.Errorf("CA private key does not match the CA certificate")
+		}
+
 		ca.rootKey = edKey
 		ca.canSign = true
 	}
 
 	return ca, nil
 }
+
+// clockSkewAllowance is how far node certificates are backdated.
+const clockSkewAllowance = 5 * time.Minute
 
 // NodeCertRequest contains information for creating a node certificate
 type NodeCertRequest struct {
@@ -216,7 +225,9 @@ func (ca *CertificateAuthority) IssueCertificate(req *NodeCertRequest) (*x509.Ce
 			CommonName:   req.NodeID,
 			Organization: ca.RootCert.Subject.Organization,
 		},
-		NotBefore:             now,
+		// Backdated so a node whose clock runs slightly behind the admin's
+		// does not see its fresh certificate as "not yet valid".
+		NotBefore:             now.Add(-clockSkewAllowance),
 		NotAfter:              now.Add(validity),
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyAgreement,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},

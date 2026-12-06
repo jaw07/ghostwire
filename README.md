@@ -26,7 +26,8 @@ ghostwire up -f
 
 # Create enrollment token against the RUNNING daemon (no passphrase, honored
 # immediately). enroll create still works offline against the encrypted config.
-# token list / token revoke <id-prefix> manage existing tokens the same way.
+# enroll list / enroll revoke <id-prefix> manage tokens offline (with the daemon
+# stopped: a running daemon holds its own copy and overwrites the file).
 ghostwire token create --role operator --expires 1h
 
 # Join from another node
@@ -37,6 +38,29 @@ ghostwire panic --wipe-all --force
 ```
 
 GUI runs on `127.0.0.1:9999` (loopback only) with token auth, printed at startup.
+
+### Low-latency (peer-to-peer) mode
+
+The default transport, `https-mimic`, carries WireGuard inside a TLS/TCP stream.
+That hides the tunnel but adds TCP's head-of-line blocking: one lost segment
+stalls everything behind it, which shows up as stutter on live video. Where the
+underlay allows UDP, use the direct transport instead:
+
+```bash
+ghostwire init --mesh-name ops --transport direct --wg-port 51820 --listen :8443
+```
+
+Every node then runs plain WireGuard UDP on the one mesh-wide port and peers
+talk to each other directly. The transport is chosen per mesh at `init` and
+inherited by every node that joins. At least one side of each pair must be
+reachable (public address or forwarded UDP port); there is no relay or hole
+punching yet.
+
+`ghostwire up --advertise-ip <ip>` (or `GHOSTWIRE_ADVERTISE_IP`) sets the
+underlay address a node announces to its peers. Set it on a VPS behind 1:1 NAT
+(to the public IP) or when the mesh runs across another overlay such as
+Cloudflare Mesh or a site VPN (to that overlay's address); otherwise the node
+announces the first private address it finds.
 
 ### Non-interactive / headless
 
@@ -52,13 +76,14 @@ CLI
   init | join | up | down | status | enroll | token | panic | version
 Mesh
   SWIM gossip (UDP 7947, HMAC-SHA256, replay dedup)
-  Routing table (direct / relay / multi-hop)
-  NAT traversal (STUN + hole punch)
-  Policy engine (CEL, default-deny)
-  Certificate renewal (nonce-protected)
+  Routing table (direct / relay): built from gossip and logged; not used for forwarding
+  NAT traversal (STUN + hole punch): package exists, not wired into the daemon
+  Policy engine (CEL, default-deny; observe-only unless GHOSTWIRE_POLICY_ENFORCE=1)
+  Certificate renewal: client only (see below)
 Transport
   HTTPS-mimic: TLS 1.3 -> HTTP POST knock -> 101 WebSocket upgrade -> binary frames
-  Direct UDP, or hybrid (direct with HTTPS-mimic fallback)
+  Direct UDP: peer-to-peer WireGuard on one mesh-wide port (lowest latency)
+  Hybrid: direct UDP that also accepts HTTPS-mimic connections (no automatic fallback yet)
   QUIC, domain fronting, DNS-over-HTTPS: packages exist, not wired into the daemon
 Tunnel
   WireGuard via wireguard-go
@@ -204,6 +229,8 @@ Tokens can be minted two ways:
 - `ghostwire token create` — calls the **running daemon** over its loopback API. The token is added to the in-memory config, so the enrollment server honors it immediately (no restart) and the on-disk config is not decrypted a second time. Preferred for a live admin node.
 - `ghostwire enroll create` — decrypts the admin config offline and appends the token. Use when no daemon is running; a running daemon won't see the new token until it reloads.
 
+Node names must be 1-63 characters of letters, digits, `.`, `_` or `-`, and must be unique. A name already in use is refused unless the token was created for exactly that name (`token create --name <node>`), which is how a node whose certificate lapsed re-enrolls and keeps its mesh IP. The admin node's own name can never be re-issued.
+
 A node's advertised transport endpoint comes from `Transport.HTTPS.AdvertiseEndpoint` (set via `init --advertise`) when present, otherwise the admin host + transport port.
 
 ### Certificate renewal
@@ -263,7 +290,7 @@ WipeBytes(h[:])                      -- SHA-512 intermediate zeroed immediately
 
 The Ed25519 and X25519 keys are mathematically linked via the birational equivalence between the twisted Edwards curve (Ed25519) and the Montgomery curve (Curve25519). The conversion uses `edwards25519.ScalarBaseMult` followed by `BytesMontgomery()` for the Edwards-to-Montgomery point mapping.
 
-This shared keypair is **intentional and load-bearing**: a node's CA-signed Ed25519 certificate authenticates its WireGuard identity precisely because the WireGuard public key is the birational image of the certificate's Ed25519 public key (verified in `pki/verify.go`). Deriving the WireGuard key independently would sever that binding and break peer authentication. Using one Ed25519/X25519 pair for both signatures and Diffie-Hellman is a well-analyzed, accepted construction.
+This shared keypair is **intentional and load-bearing**: a node's CA-signed Ed25519 certificate authenticates its WireGuard identity precisely because the WireGuard public key is the birational image of the certificate's Ed25519 public key. The check lives in `pki/verify.go`, but **the daemon does not call it yet**: at runtime a peer is admitted from gossip (authenticated by the shared mesh secret), not by presenting its certificate. Certificates are verified once, by the joining node at enrollment. Deriving the WireGuard key independently would sever that binding and break peer authentication. Using one Ed25519/X25519 pair for both signatures and Diffie-Hellman is a well-analyzed, accepted construction.
 
 ## Gossip
 
@@ -470,7 +497,7 @@ Traffic path:
 
 **Status: library only.** `internal/pqc` implements the exchange below and is tested, but nothing in the daemon calls it yet; the tunnel's key agreement is WireGuard's classical Noise IK. It is kept as the building block for a future PQ-protected transport handshake.
 
-Hybrid X25519 + Kyber-768 (ML-KEM). Both must be broken to recover the shared secret.
+Hybrid X25519 + Kyber-768 (round-3 Kyber via `circl`, which is not wire-compatible with the standardized FIPS 203 ML-KEM). Both must be broken to recover the shared secret.
 
 ```
 Alice                                            Bob
@@ -549,7 +576,7 @@ Distinguishing full-cone from restricted-cone NAT would need the extra STUN chan
 
 ## Chat
 
-Encrypted mesh chat between nodes. Messages broadcast via gossip, displayed in the GUI in real-time via WebSocket.
+Mesh chat between nodes. Messages are HMAC-authenticated with the mesh secret but **not encrypted**: they travel as plaintext JSON over gossip UDP on the underlay. The displayed sender is the gossip-level origin of the message. Messages broadcast via gossip, displayed in the GUI in real-time via WebSocket.
 
 ```
 Node A (GUI)                    Gossip                    Node B (GUI)
@@ -699,7 +726,7 @@ docker compose -f docker-compose.test.yml build
 bash testdata/mesh-test/run-mesh-test.sh
 ```
 
-3 containers (admin, relay, operator) on a bridge network. Tests init, enroll, join, daemon start, WireGuard tunnel, mesh overlay ping, gossip discovery, network degradation (tc netem 50ms latency + 5% loss), panic wipe. GUI on ports 9901-9903.
+3 containers (admin, relay, operator) on a bridge network. Tests init, enroll, join, daemon start, WireGuard tunnel, mesh overlay ping, gossip discovery, network degradation (tc netem 50ms latency + 5% loss), panic wipe. The compose file publishes ports 9901-9903, but the GUI binds to loopback inside each container, so it is not reachable from the host through them.
 
 ## Requirements
 

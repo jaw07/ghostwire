@@ -335,16 +335,10 @@ func joinMesh(tokenStr, endpoint, nodeName, configDir string) error {
 }
 
 // transportPortFromConfig returns the WireGuard transport port advertised in
-// the mesh transport config, falling back to "8444" if it is unset/unparseable.
-// This avoids hardcoding the port so a non-default TransportListenAddr is
-// honored when synthesizing the admin peer endpoint.
+// the mesh transport config for the active transport (WireGuard UDP port for
+// direct/hybrid, HTTPS transport listener port otherwise).
 func transportPortFromConfig(tc config.TransportConfig) string {
-	if addr := tc.HTTPS.TransportListenAddr; addr != "" {
-		if _, p, err := net.SplitHostPort(addr); err == nil && p != "" {
-			return p
-		}
-	}
-	return "8444"
+	return tc.PeerPort()
 }
 
 // pinnedMeshCAVerifier returns a tls.Config.VerifyConnection callback that

@@ -232,6 +232,9 @@ func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret [
 		}
 	case "hybrid":
 		cfg.TransportMode = "hybrid"
+		// Hybrid sends over direct UDP and additionally accepts HTTPS
+		// transport connections, so it needs the mesh-wide UDP port too.
+		cfg.ListenPort = meshCfg.Transport.DirectPort()
 		cfg.HTTPSConfig = &BindConfig{
 			ServerName:     meshCfg.Transport.HTTPS.ServerName,
 			MeshSecret:     meshSecret,
@@ -241,9 +244,9 @@ func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret [
 		}
 	case "direct", "":
 		cfg.TransportMode = "direct"
-		if meshCfg.Transport.Direct.ListenPort > 0 {
-			cfg.ListenPort = meshCfg.Transport.Direct.ListenPort
-		}
+		// Listen on the mesh-wide UDP port (not a random one) so peers that
+		// learn this node's address through gossip know where to send.
+		cfg.ListenPort = meshCfg.Transport.DirectPort()
 	}
 
 	return New(cfg)

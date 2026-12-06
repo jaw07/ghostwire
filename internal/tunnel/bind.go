@@ -61,19 +61,83 @@ func newWSConnServer(c net.Conn) (*wsConn, error) {
 	return &wsConn{Conn: c, lenMask: mask, isClient: false}, nil
 }
 
-// Write wraps data in a WebSocket binary frame: 0x82 + length + mask + payload
-func (w *wsConn) Write(b []byte) (int, error) {
-	// Add random padding (4-64 bytes) to resist packet-size analysis.
-	// Uses crypto/rand to prevent padding length from leaking payload content.
-	var padByte [1]byte
-	rand.Read(padByte[:])
-	padLen := 4 + int(padByte[0]%61)
-	padded := make([]byte, len(b)+padLen)
-	copy(padded, b)
-	rand.Read(padded[len(b):]) // random padding bytes
+// wsFramePool recycles send-side frame buffers. A tunnel carrying video
+// sends thousands of frames a second; building each one in a pooled buffer
+// keeps the send path free of per-packet garbage.
+var wsFramePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 2048)
+		return &b
+	},
+}
 
-	frame := encodeWSFrame(0x82, padded, len(b), w.lenMask, w.isClient) // 0x82 = binary, final
+const (
+	wsMaxPadding = 64
+	// wsMaxFramePayload is the largest frame body decodeWSFrame accepts.
+	wsMaxFramePayload = 65536 + 2
+	// wsMaxData is the largest packet that still decodes with maximum padding.
+	wsMaxData = wsMaxFramePayload - 2 - wsMaxPadding
+)
+
+// Write wraps data in a WebSocket binary frame: 0x82 + length + mask + payload.
+// The wire format is the one encodeWSFrame produces; this builds it in a single
+// pooled buffer with one read of the random source.
+func (w *wsConn) Write(b []byte) (int, error) {
+	if len(b) > wsMaxData {
+		return 0, fmt.Errorf("ws frame payload too large: %d > %d", len(b), wsMaxData)
+	}
+
+	// One draw covers the padding length (1 byte), the RFC 6455 masking key
+	// (4 bytes) and the padding itself (4-64 bytes). crypto/rand keeps the
+	// padding length independent of the payload.
+	var rnd [1 + 4 + wsMaxPadding]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return 0, fmt.Errorf("ws frame randomness: %w", err)
+	}
+	padLen := 4 + int(rnd[0]%61)
+	maskKey := rnd[1:5]
+	padding := rnd[5 : 5+padLen]
+
+	payloadLen := 2 + len(b) + padLen // masked real length + data + padding
+
+	bufp := wsFramePool.Get().(*[]byte)
+	frame := (*bufp)[:0]
+
+	lenByte := byte(0)
+	if w.isClient {
+		lenByte = 0x80 // MASK bit: client-to-server frames are masked
+	}
+	switch {
+	case payloadLen < 126:
+		frame = append(frame, 0x82, lenByte|byte(payloadLen))
+	case payloadLen < 65536:
+		frame = append(frame, 0x82, lenByte|126, byte(payloadLen>>8), byte(payloadLen))
+	default:
+		frame = append(frame, 0x82, lenByte|127)
+		frame = binary.BigEndian.AppendUint64(frame, uint64(payloadLen))
+	}
+	if w.isClient {
+		frame = append(frame, maskKey...)
+	}
+
+	body := len(frame)
+	frame = append(frame, byte(len(b)>>8)^w.lenMask[0], byte(len(b))^w.lenMask[1])
+	frame = append(frame, b...)
+	frame = append(frame, padding...)
+	if w.isClient {
+		payload := frame[body:]
+		for i := range payload {
+			payload[i] ^= maskKey[i%4]
+		}
+	}
+
 	_, err := w.Conn.Write(frame)
+
+	if cap(frame) <= 4096 { // don't let one jumbo packet pin a large buffer
+		*bufp = frame[:0]
+		wsFramePool.Put(bufp)
+	}
+
 	if err != nil {
 		return 0, err
 	}
@@ -182,7 +246,7 @@ func decodeWSFrame(r io.Reader, lenMask [2]byte) ([]byte, error) {
 		}
 	}
 
-	if payloadLen < 2 || payloadLen > 65536+2 {
+	if payloadLen < 2 || payloadLen > wsMaxFramePayload {
 		return nil, fmt.Errorf("invalid ws frame length: %d", payloadLen)
 	}
 
@@ -409,16 +473,16 @@ func (b *HTTPSBind) Send(bufs [][]byte, endpoint conn.Endpoint) error {
 		return fmt.Errorf("invalid endpoint type")
 	}
 
-	// Use write lock for full check-then-dial to prevent duplicate connections
-	b.connsMu.Lock()
+	// Per-packet fast path: a read lock is enough to find the established
+	// connection, so sends to different peers do not serialize on this map.
+	b.connsMu.RLock()
 	existing, exists := b.remoteConns[ep.addr]
+	b.connsMu.RUnlock()
 
 	var c net.Conn
 	if exists && existing.conn != nil {
 		c = existing.conn
-		b.connsMu.Unlock()
 	} else {
-		b.connsMu.Unlock()
 
 		// Dial outside the lock (slow I/O operation)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -435,15 +499,20 @@ func (b *HTTPSBind) Send(bufs [][]byte, endpoint conn.Endpoint) error {
 		if existing2, exists2 := b.remoteConns[ep.addr]; exists2 && existing2.conn != nil {
 			// Another goroutine won the race — close our connection and use theirs
 			b.connsMu.Unlock()
-			c.(*wsConn).Conn.Close()
+			// (Close through the interface: with obfuscation enabled c is not
+			// a *wsConn, and asserting that type here crashed the daemon.)
+			c.Close()
 			c = existing2.conn
 		} else {
-			ep.conn = c
-			b.remoteConns[ep.addr] = ep
+			// Register a fresh endpoint value rather than mutating the one
+			// WireGuard holds: an earlier receiveLoop may still be reading
+			// that endpoint's previous connection.
+			live := &httpsEndpoint{conn: c, addr: ep.addr}
+			b.remoteConns[ep.addr] = live
 			b.connsMu.Unlock()
 
 			// Start receiver goroutine for this connection
-			go b.receiveLoop(ep)
+			go b.receiveLoop(live)
 		}
 	}
 
@@ -500,8 +569,10 @@ func (b *HTTPSBind) dialRaw(ctx context.Context, addr string) (net.Conn, error) 
 		tlsConn.Close()
 		return nil, fmt.Errorf("read knock response: %w", err)
 	}
-	// Accept both 200 OK (legacy) and 101 Switching Protocols (WebSocket upgrade)
-	if n < 12 || (string(buf[9:12]) != "200" && string(buf[9:12]) != "101") {
+	// Only 101 Switching Protocols means the knock was accepted. A listener
+	// answers a rejected knock with a 200 cover page, so treating 200 as
+	// success would hand WireGuard a connection the peer is about to close.
+	if n < 12 || string(buf[9:12]) != "101" {
 		tlsConn.Close()
 		return nil, fmt.Errorf("knock failed: %s", string(buf[:n]))
 	}
@@ -543,9 +614,15 @@ func (b *HTTPSBind) receiveLoop(ep *httpsEndpoint) {
 		ep.conn.SetReadDeadline(time.Now().Add(transportIdleTimeout))
 		n, err := ep.conn.Read(buf)
 		if err != nil {
-			// Connection closed, idle-timed-out, or error
+			// Connection closed, idle-timed-out, or error. Close it (an idle
+			// timeout leaves the socket open otherwise) and drop the map
+			// entry only if it is still ours: a reconnect may already have
+			// registered a newer connection under the same address.
+			ep.conn.Close()
 			b.connsMu.Lock()
-			delete(b.remoteConns, ep.addr)
+			if b.remoteConns[ep.addr] == ep {
+				delete(b.remoteConns, ep.addr)
+			}
 			b.connsMu.Unlock()
 			return
 		}
@@ -783,7 +860,10 @@ func (b *HTTPSBind) handleIncoming(c net.Conn) {
 	peerKey := b.transport.ValidateKnock(buf)
 	if peerKey == nil {
 		// Not a valid knock — serve cover response and close
-		cover := "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 44\r\n\r\n<html><body>Nothing to see here.</body></html>"
+		// Content-Length is computed: a mismatched length is a malformed
+		// response that an active prober can fingerprint.
+		const coverBody = "<html><body>Nothing to see here.</body></html>"
+		cover := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n%s", len(coverBody), coverBody)
 		c.Write([]byte(cover))
 		c.Close()
 		return

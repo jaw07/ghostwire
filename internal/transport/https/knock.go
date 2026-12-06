@@ -120,6 +120,7 @@ type KnockValidator struct {
 	window       time.Duration
 	clockSkew    time.Duration
 	knownClients map[string][]byte // pubKeyHex -> pubKey
+	clientsMu    sync.RWMutex      // guards knownClients (peers are added from gossip while connections validate)
 	seenKnocks   map[string]int64  // knockHex -> expiry unix timestamp
 	seenMu       sync.Mutex
 }
@@ -137,11 +138,15 @@ func NewKnockValidator(meshSecret []byte, window time.Duration) *KnockValidator 
 
 // AddKnownClient adds a client public key for validation
 func (kv *KnockValidator) AddKnownClient(pubKey []byte) {
+	kv.clientsMu.Lock()
+	defer kv.clientsMu.Unlock()
 	kv.knownClients[hex.EncodeToString(pubKey)] = pubKey
 }
 
 // RemoveKnownClient removes a client public key
 func (kv *KnockValidator) RemoveKnownClient(pubKey []byte) {
+	kv.clientsMu.Lock()
+	defer kv.clientsMu.Unlock()
 	delete(kv.knownClients, hex.EncodeToString(pubKey))
 }
 
@@ -197,18 +202,32 @@ func (kv *KnockValidator) Validate(req *http.Request) []byte {
 	}
 	currentWindow := now / windowSecs
 
+	// Snapshot the client set: peers are registered concurrently by gossip.
+	kv.clientsMu.RLock()
+	clients := make([][]byte, 0, len(kv.knownClients))
+	for _, k := range kv.knownClients {
+		clients = append(clients, k)
+	}
+	kv.clientsMu.RUnlock()
+
 	// Try current and adjacent windows (for clock skew)
 	for _, windowOffset := range []int64{0, -1, 1} {
 		window := currentWindow + windowOffset
 
 		// Try each known client
-		for _, clientPubKey := range kv.knownClients {
+		for _, clientPubKey := range clients {
 			expectedKnock := kv.computeExpectedKnock(clientPubKey, window)
 
 			// Constant-time comparison to prevent timing attacks
 			if hmac.Equal(presentedKnock, expectedKnock[:48]) {
 				// Mark as used — kept for 3 windows, covering the {W-1, W, W+1} skew range
+				// Re-check under the lock so two concurrent copies of the
+				// same knock cannot both be accepted.
 				kv.seenMu.Lock()
+				if _, seen := kv.seenKnocks[knockKey]; seen {
+					kv.seenMu.Unlock()
+					return nil
+				}
 				kv.seenKnocks[knockKey] = now + windowSecs*3
 				kv.seenMu.Unlock()
 				return clientPubKey

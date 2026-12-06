@@ -28,6 +28,8 @@ func newInitCmd() *cobra.Command {
 		serverName        string
 		listenAddr        string
 		advertiseEndpoint string
+		transportMode     string
+		wgPort            int
 	)
 
 	cmd := &cobra.Command{
@@ -63,7 +65,16 @@ The admin config will be saved to the output directory.`,
 				}
 			}
 
-			return initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr, advertiseEndpoint, passphrase)
+			switch transportMode {
+			case "https-mimic", "direct", "hybrid":
+			default:
+				return fmt.Errorf("invalid --transport %q (valid: https-mimic, direct, hybrid)", transportMode)
+			}
+			if wgPort < 1 || wgPort > 65535 {
+				return fmt.Errorf("invalid --wg-port %d", wgPort)
+			}
+
+			return initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr, advertiseEndpoint, transportMode, wgPort, passphrase)
 		},
 	}
 
@@ -74,11 +85,16 @@ The admin config will be saved to the output directory.`,
 	cmd.Flags().StringVar(&serverName, "server-name", "", "TLS server name (SNI) for HTTPS transport")
 	cmd.Flags().StringVar(&listenAddr, "listen", ":443", "listen address for HTTPS transport")
 	cmd.Flags().StringVar(&advertiseEndpoint, "advertise", "", "host:port enrolling nodes should dial for the transport (e.g. behind a tunnel/NAT)")
+	cmd.Flags().StringVar(&transportMode, "transport", "https-mimic", "mesh transport: https-mimic (obfuscated, TCP), direct (peer-to-peer WireGuard UDP, lowest latency), hybrid (direct UDP, also accepts https-mimic)")
+	cmd.Flags().IntVar(&wgPort, "wg-port", config.DefaultDirectPort, "mesh-wide WireGuard UDP port for the direct/hybrid transports")
 
 	return cmd
 }
 
-func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr, advertiseEndpoint, passphrase string) error {
+func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr, advertiseEndpoint, transportMode string, wgPort int, passphrase string) error {
+	if transportMode == "" {
+		transportMode = "https-mimic"
+	}
 	// Set defaults
 	if outputDir == "" {
 		home, err := os.UserHomeDir()
@@ -182,7 +198,7 @@ func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr,
 			AssignedIP:      adminIP.String(),
 			MeshSecret:      hex.EncodeToString(meshSecret),
 			Transport: config.TransportConfig{
-				Active: "https-mimic",
+				Active: transportMode,
 				HTTPS: config.HTTPSTransportConfig{
 					ServerName:          serverName,
 					AdvertiseEndpoint:   advertiseEndpoint,
@@ -191,7 +207,8 @@ func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr,
 					TransportListenAddr: ":8444",
 				},
 				Direct: config.DirectTransportConfig{
-					Enabled: true,
+					Enabled:    true,
+					ListenPort: wgPort,
 				},
 			},
 		},
