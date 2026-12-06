@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -108,12 +109,15 @@ func sameRoleSet(a, b []string) bool {
 // enrollment server: its TLS certificate must chain to the mesh CA. The name
 // is not checked, because the server is reached by mesh IP while its
 // certificate names the host's underlay address.
-func meshPinnedClient(caCert *x509.Certificate) *http.Client {
+func meshPinnedClient(caCert *x509.Certificate, dial func(ctx context.Context, network, addr string) (net.Conn, error)) *http.Client {
 	roots := x509.NewCertPool()
 	roots.AddCert(caCert)
 	return &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
+			// nil uses the host network; a userspace-mode daemon passes its
+			// in-process mesh dialer.
+			DialContext: dial,
 			TLSClientConfig: &tls.Config{
 				MinVersion:             tls.VersionTLS13,
 				InsecureSkipVerify:     true, // chain is verified by VerifyConnection below

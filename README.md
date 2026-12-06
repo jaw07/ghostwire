@@ -602,6 +602,25 @@ A2:P2 = external addr from STUN server 2
 
 Distinguishing full-cone from restricted-cone NAT would need the extra STUN change-request tests; the detector does not run them, so any consistent mapping is treated as port-restricted (still hole-punchable).
 
+## Userspace mode (no TUN, no root)
+
+`ghostwire up` normally creates a kernel TUN interface, which needs root or `NET_ADMIN` and `/dev/net/tun`. Where those are not available — a Kasm workspace, an unprivileged container or pod, a locked-down laptop — run it with `--userspace` (or `GHOSTWIRE_USERSPACE=1`). The tunnel then ends in a TCP/IP stack inside the ghostwire process: nothing privileged, and no change to the host's network.
+
+```bash
+ghostwire up -f --userspace --socks 127.0.0.1:1080 \
+  --expose 5760 --expose udp:14550 --expose 8080=127.0.0.1:3000
+```
+
+The host's own applications cannot route to mesh addresses in this mode, so the mesh is reached through the daemon:
+
+| | |
+|---|---|
+| `--socks ADDR` | SOCKS5 proxy (no auth, CONNECT) on a local address; default `127.0.0.1:1080`, empty to disable. Point a browser or tool at it to open TCP connections to mesh IPs. It only connects to IP addresses inside the mesh subnet. |
+| `--expose [tcp\|udp:]PORT[=HOST:PORT]` | Makes a local service reachable from the mesh on this node's mesh IP. The target defaults to `127.0.0.1:PORT`. UDP forwards reply to whichever mesh peer sent last (one stream: telemetry, video). |
+| MAVLink links | Link targets are dialed through the mesh, so the forwarder works unchanged. |
+
+Everything else is the same: gossip, certificates and renewal, policy, relaying (a userspace node can be a relay), and every transport. An admin in userspace mode also serves the enrollment API on its mesh address, so nodes can renew through the tunnel. What does not work is anything that expects an interface: `ping` to a mesh IP from the host, or applications that cannot use a SOCKS proxy or a forwarded port. Throughput is lower than with a kernel TUN, and the binary carries the network stack (about 3 MB).
+
 ## Relay and NAT
 
 Two nodes that are both behind NAT cannot open a connection to each other. A node with the `relay` or `admin` role on a reachable address (a VPS) solves that in two ways.
@@ -782,6 +801,6 @@ bash testdata/mesh-test/run-mesh-test.sh
 ## Requirements
 
 - Go 1.26+
-- Root/admin for TUN device
+- Root/admin for the TUN device, or `--userspace` to run without either
 - macOS, Linux, or Windows
 - Docker (optional, for integration tests)

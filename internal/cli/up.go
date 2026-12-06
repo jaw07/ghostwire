@@ -13,9 +13,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -45,6 +47,9 @@ func newUpCmd() *cobra.Command {
 		foreground  bool
 		configDir   string
 		advertiseIP string
+		userspace   bool
+		socksAddr   string
+		exposes     []string
 	)
 
 	cmd := &cobra.Command{
@@ -65,6 +70,18 @@ to run in the foreground (useful for systemd or containers).`,
 				}
 				advertiseIPOverride = advertiseIP
 			}
+			if os.Getenv("GHOSTWIRE_USERSPACE") == "1" {
+				userspace = true
+			}
+			if !userspace && len(exposes) > 0 {
+				return fmt.Errorf("--expose applies to --userspace mode (with a kernel TUN, mesh peers reach local services directly)")
+			}
+			for _, spec := range exposes {
+				if _, _, _, err := tunnel.ParseExpose(spec); err != nil {
+					return err
+				}
+			}
+			upUserspace = userspaceOptions{enabled: userspace, socks: socksAddr, exposes: exposes}
 			return startDaemon(configDir, foreground)
 		},
 	}
@@ -76,8 +93,25 @@ to run in the foreground (useful for systemd or containers).`,
 		"underlay IP other nodes should use to reach this node (default: auto-detect; env GHOSTWIRE_ADVERTISE_IP). "+
 			"Set it on a VPS behind 1:1 NAT (public IP) or when the mesh runs over an overlay such as Cloudflare Mesh or a VPN (that overlay's IP)")
 
+	cmd.Flags().BoolVar(&userspace, "userspace", false,
+		"run the tunnel as an in-process network stack instead of a kernel TUN: needs no root, NET_ADMIN or /dev/net/tun (env GHOSTWIRE_USERSPACE=1). "+
+			"The mesh is then reached through --socks and --expose rather than host routing")
+	cmd.Flags().StringVar(&socksAddr, "socks", "127.0.0.1:1080",
+		"with --userspace: local address of a SOCKS5 proxy into the mesh (empty to disable)")
+	cmd.Flags().StringArrayVar(&exposes, "expose", nil,
+		"with --userspace: make a local service reachable on this node's mesh IP, as [tcp|udp:]PORT[=HOST:PORT] (repeatable; target defaults to 127.0.0.1:PORT)")
+
 	return cmd
 }
+
+// userspaceOptions carries the --userspace flags into startDaemon.
+type userspaceOptions struct {
+	enabled bool
+	socks   string
+	exposes []string
+}
+
+var upUserspace userspaceOptions
 
 // advertiseIPOverride, when set, replaces the auto-detected underlay address
 // that this node advertises to peers.
@@ -240,7 +274,7 @@ func startDaemon(configDir string, foreground bool) error {
 
 	// Create tunnel device
 	fmt.Println("Creating WireGuard tunnel...")
-	dev, err := tunnel.NewFromConfig(meshConfig, wgPrivateKey, meshSecret)
+	dev, err := tunnel.NewFromConfig(meshConfig, wgPrivateKey, meshSecret, tunnel.Options{Userspace: upUserspace.enabled})
 	if err != nil {
 		return fmt.Errorf("create tunnel: %w", err)
 	}
@@ -263,6 +297,32 @@ func startDaemon(configDir string, foreground bool) error {
 	fmt.Printf("  Public Key:  %s\n", pubKeyB64)
 	fmt.Printf("  Subnet:      %s\n", meshConfig.MeshSubnet)
 	fmt.Println()
+
+	// Userspace mode: the host cannot route to the mesh, so open the doors
+	// into and out of it.
+	meshNet := dev.MeshNet()
+	if meshNet != nil {
+		fmt.Println("Userspace mode: no kernel interface; the mesh is reached through this process")
+		if upUserspace.socks != "" {
+			if prefix, perr := netip.ParsePrefix(meshConfig.MeshSubnet); perr != nil {
+				fmt.Printf("  Warning: SOCKS proxy not started: %v\n", perr)
+			} else if proxy, addr, serr := meshNet.ServeSOCKS5(upUserspace.socks, prefix); serr != nil {
+				fmt.Printf("  Warning: SOCKS proxy not started: %v\n", serr)
+			} else {
+				defer proxy.Close()
+				fmt.Printf("  SOCKS5 proxy into the mesh: %s\n", addr)
+			}
+		}
+		for _, spec := range upUserspace.exposes {
+			fwd, eerr := dev.Expose(spec)
+			if eerr != nil {
+				return fmt.Errorf("expose %s: %w", spec, eerr)
+			}
+			defer fwd.Close()
+			fmt.Printf("  Exposed on %s: %s\n", meshConfig.AssignedIP, spec)
+		}
+		fmt.Println()
+	}
 
 	// Start HTTPS transport listener for incoming tunnel connections.
 	// Uses a separate port from the enrollment server to avoid conflicts.
@@ -515,6 +575,10 @@ func startDaemon(configDir string, foreground bool) error {
 
 	// Initialize MAVLink forwarder (configurable TCP/UDP port forwarding)
 	mavForwarder := mavlink.NewForwarder()
+	if meshNet != nil {
+		// Link targets are mesh addresses: dial them through the mesh stack.
+		mavForwarder.Dial = meshNet.Dial
+	}
 	mavForwarder.OnChange = func(links []mavlink.LinkInfo) {
 		if guiServer != nil {
 			var jsonLinks []map[string]interface{}
@@ -713,7 +777,11 @@ func startDaemon(configDir string, foreground bool) error {
 						// the tunnel, over TLS pinned to the mesh CA.
 						renewalCfg.AdminEndpoint = adminRenewalURL(meshConfig)
 						if caCert != nil {
-							renewalCfg.HTTPClient = meshPinnedClient(caCert)
+							var dial func(context.Context, string, string) (net.Conn, error)
+							if meshNet != nil {
+								dial = meshNet.DialContext
+							}
+							renewalCfg.HTTPClient = meshPinnedClient(caCert, dial)
 						}
 						if verifier != nil {
 							nodeID := meshConfig.NodeID
@@ -885,10 +953,24 @@ func startDaemon(configDir string, foreground bool) error {
 
 		// Start server in goroutine
 		go func() {
-			if err := enrollServer.Start(); err != nil {
+			if err := enrollServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				fmt.Printf("Enrollment server error: %v\n", err)
 			}
 		}()
+
+		// In userspace mode the host listener is not on the mesh address, so
+		// serve the API (enrollment, and renewal for nodes) there as well.
+		if meshNet != nil {
+			if _, port, perr := net.SplitHostPort(enrollAddr); perr == nil {
+				if p, cerr := net.LookupPort("tcp", port); cerr == nil {
+					if ln, lerr := meshNet.ListenTCP(p); lerr == nil {
+						go enrollServer.ServeOn(ln)
+					} else {
+						fmt.Printf("  Warning: enrollment API not available on the mesh address: %v\n", lerr)
+					}
+				}
+			}
+		}
 
 		// Keep the admin's own certificate fresh while the daemon runs.
 		go func() {
@@ -963,7 +1045,7 @@ func startDaemon(configDir string, foreground bool) error {
 		})
 
 		go func() {
-			if err := guiServer.Start(); err != nil {
+			if err := guiServer.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				fmt.Printf("GUI server error: %v\n", err)
 			}
 		}()
