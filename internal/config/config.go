@@ -98,6 +98,13 @@ type HTTPSTransportConfig struct {
 	// peers fall back to the admin host + transport port.
 	AdvertiseEndpoint string `yaml:"advertise_endpoint,omitempty"`
 
+	// HostHeader is the HTTP Host sent in the transport's WebSocket upgrade.
+	// It defaults to ServerName. Setting it to something different from
+	// ServerName is domain fronting: the TLS SNI (ServerName) names the front
+	// domain the network sees, while the Host header names the real service
+	// the CDN routes to.
+	HostHeader string `yaml:"host_header,omitempty"`
+
 	// Obfuscate enables an additional padding-mimicry layer on the transport
 	// (frames are padded to common HTTPS sizes). It is OFF by default and must
 	// be set identically on ALL nodes in the mesh — a mismatch breaks the
