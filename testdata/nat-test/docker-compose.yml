@@ -1,0 +1,83 @@
+# Two nodes behind separate NAT routers, a public relay, and an unprivileged
+# userspace node. Run with testdata/nat-test/run.sh from the repository root.
+#
+#   lan-a 10.213.1.0/24          wan 10.213.0.0/24          lan-b 10.213.2.0/24
+#   node-a .2 --- gw-a .254|.21 ----+---- .22|.254 gw-b --- .2 node-b
+#                                   |
+#                         relay .10 +  + .30 node-k (no NET_ADMIN, no TUN)
+name: gw-nat
+
+x-node: &node
+  image: ghostwire-nattest
+  environment:
+    GHOSTWIRE_PASSPHRASE: nat-test-passphrase
+
+services:
+  relay:
+    <<: *node
+    build:
+      context: ../..
+      dockerfile: testdata/nat-test/Dockerfile
+    container_name: gwn-relay
+    hostname: relay-1
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks:
+      wan: { ipv4_address: 10.213.0.10 }
+
+  gw-a:
+    <<: *node
+    container_name: gwn-gw-a
+    cap_add: [NET_ADMIN]
+    sysctls: { net.ipv4.ip_forward: "1" }
+    networks:
+      wan: { ipv4_address: 10.213.0.21 }
+      lan-a: { ipv4_address: 10.213.1.254 }
+
+  gw-b:
+    <<: *node
+    container_name: gwn-gw-b
+    cap_add: [NET_ADMIN]
+    sysctls: { net.ipv4.ip_forward: "1" }
+    networks:
+      wan: { ipv4_address: 10.213.0.22 }
+      lan-b: { ipv4_address: 10.213.2.254 }
+
+  node-a:
+    <<: *node
+    container_name: gwn-node-a
+    hostname: node-a
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks:
+      lan-a: { ipv4_address: 10.213.1.2 }
+
+  node-b:
+    <<: *node
+    container_name: gwn-node-b
+    hostname: node-b
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks:
+      lan-b: { ipv4_address: 10.213.2.2 }
+
+  # No capabilities and no TUN device: what a Kasm workspace gives you.
+  node-k:
+    <<: *node
+    container_name: gwn-node-k
+    hostname: node-k
+    cap_drop: [ALL]
+    networks:
+      wan: { ipv4_address: 10.213.0.30 }
+
+networks:
+  wan:
+    ipam: { config: [{ subnet: 10.213.0.0/24 }] }
+  # Not `internal`: Docker drops frames on an internal bridge whose destination
+  # is outside its subnet, which would stop the nodes using gw-a/gw-b as
+  # routers. Isolation between the LANs comes from Docker's inter-bridge rules
+  # (the script verifies it).
+  lan-a:
+    ipam: { config: [{ subnet: 10.213.1.0/24 }] }
+  lan-b:
+    ipam: { config: [{ subnet: 10.213.2.0/24 }] }
