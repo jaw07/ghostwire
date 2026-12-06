@@ -29,6 +29,10 @@ type Peer struct {
 	// Roles are the peer's assigned roles
 	Roles []string
 
+	// Via is the node ID of the relay this peer's traffic is currently routed
+	// through, or "" when it goes over the peer's own direct link.
+	Via string
+
 	// LastHandshake is the time of the last successful handshake
 	LastHandshake time.Time
 

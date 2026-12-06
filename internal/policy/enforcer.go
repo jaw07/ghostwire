@@ -59,7 +59,7 @@ type Enforcer struct {
 
 // flowKey identifies a flow for the verdict cache.
 type flowKey struct {
-	ingress  bool
+	dir      uint8 // 0 egress, 1 ingress, 2 forward
 	src, dst netip.Addr
 	proto    uint8
 	dstPort  uint16
@@ -174,7 +174,14 @@ func (e *Enforcer) CheckPacket(packet []byte, direction string) PacketVerdict {
 	// evaluation entirely. Denials are reported through onDeny only when the
 	// verdict is first computed, so a denied flow logs once rather than once
 	// per packet on the data path.
-	key := flowKey{ingress: direction != "egress", src: srcIP, dst: dstIP, proto: protocol, dstPort: dstPort}
+	dir := uint8(1)
+	switch direction {
+	case "egress":
+		dir = 0
+	case "forward":
+		dir = 2
+	}
+	key := flowKey{dir: dir, src: srcIP, dst: dstIP, proto: protocol, dstPort: dstPort}
 	// The stamp is read before evaluating, so a verdict computed while peers
 	// or policies were changing is stored under the old stamp and never served.
 	stamp := cacheStamp{policyGen: e.engine.Generation(), peerEpoch: e.peerEpoch.Load()}
@@ -197,7 +204,25 @@ func (e *Enforcer) CheckPacket(packet []byte, direction string) PacketVerdict {
 		Direction: direction,
 	}
 
-	if direction == "egress" {
+	if direction == "forward" {
+		// Transit through this relay: neither end is us. The packet is
+		// allowed if the sending peer would be allowed to send it to the
+		// destination peer, so it is evaluated as the source's egress.
+		req.Direction = "egress"
+		if srcPeer := e.GetPeerByIP(srcIP); srcPeer != nil {
+			req.SourceNodeID = srcPeer.NodeID
+			req.SourceRoles = srcPeer.Roles
+			req.SourceCompartment = srcPeer.Compartment
+		}
+		req.SourceIP = srcIP
+		if destPeer := e.GetPeerByIP(dstIP); destPeer != nil {
+			req.DestNodeID = destPeer.NodeID
+			req.DestRoles = destPeer.Roles
+			req.DestCompartment = destPeer.Compartment
+		}
+		req.DestIP = dstIP
+		req.DestPort = dstPort
+	} else if direction == "egress" {
 		// Outbound: we are source
 		req.SourceNodeID = e.localID
 		req.SourceRoles = e.localRoles

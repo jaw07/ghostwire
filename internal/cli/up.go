@@ -444,7 +444,58 @@ func startDaemon(configDir string, foreground bool) error {
 			guiServer.BroadcastChat(msg.Sender, msg.Text, msg.Timestamp)
 		}
 	}
+	// Path selection: reach each peer directly when possible, through a relay
+	// when not, and keep trying for a direct path (see tunnel.RouteMonitor).
+	// Only members holding a relay or admin role — which their certificate
+	// vouches for — are used as relays.
+	selfIsRelay := false
+	for _, role := range meshConfig.Roles {
+		if role == "relay" || role == "admin" {
+			selfIsRelay = true
+		}
+	}
+	directUDP := meshConfig.Transport.UsesDirectUDP()
+	routeMonitor := tunnel.NewRouteMonitor(dev, selfIsRelay, func() map[string]bool {
+		relays := make(map[string]bool)
+		for _, m := range gossipService.Members().AliveMembers() {
+			if m.IsRelay() {
+				relays[m.NodeID] = true
+			}
+		}
+		return relays
+	}, directUDP)
+	routeMonitor.OnChange = func(nodeID, via string) {
+		if via == "" {
+			fmt.Printf("  Route: %s direct\n", nodeID)
+		} else {
+			fmt.Printf("  Route: %s via relay %s\n", nodeID, via)
+		}
+	}
+
 	gossipService.SetCustomHandler(func(msgType gossip.MessageType, from string, payload []byte) {
+		if msgType == gossip.MsgEndpoints {
+			// A relay telling us where it sees each peer. Those are candidate
+			// addresses for a direct link (hole punching): if the peer aims at
+			// our observed address while we aim at its, most NATs let the
+			// WireGuard handshake through.
+			sender := gossipService.Members().Get(from)
+			if !directUDP || sender == nil || !sender.IsRelay() {
+				return
+			}
+			var observed map[string]string
+			if json.Unmarshal(payload, &observed) != nil || len(observed) > 1024 {
+				return
+			}
+			for nodeID, addr := range observed {
+				if nodeID == meshConfig.NodeID {
+					continue
+				}
+				if _, err := netip.ParseAddrPort(addr); err == nil {
+					routeMonitor.AddCandidate(nodeID, addr)
+				}
+			}
+			return
+		}
 		if msgType == gossip.MsgChat {
 			var msg chat.ChatMessage
 			if json.Unmarshal(payload, &msg) == nil {
@@ -576,6 +627,9 @@ func startDaemon(configDir string, foreground bool) error {
 							fmt.Printf("  Warning: could not add peer %s to WireGuard: %v\n", m.NodeID, err)
 						} else {
 							fmt.Printf("  Added WireGuard peer: %s (%s)\n", m.NodeID, m.MeshIP)
+							// The advertised address stays a candidate for a
+							// direct link (it is the right one on a shared LAN).
+							routeMonitor.AddCandidate(m.NodeID, ep)
 						}
 					}
 				}
@@ -741,6 +795,32 @@ func startDaemon(configDir string, foreground bool) error {
 			fmt.Printf("  Gossip peer: %s endpoints=%v\n", gp.NodeID, gp.Endpoints)
 		}
 		fmt.Printf("  Joined gossip with %d peers\n", len(gossipPeers))
+	}
+
+	// Run path selection, and on a relay publish observed peer addresses.
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		tick := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			routeMonitor.Tick()
+			tick++
+			if selfIsRelay && directUDP && tick%2 == 0 {
+				if observed := routeMonitor.ObservedEndpoints(); len(observed) > 0 {
+					if data, err := json.Marshal(observed); err == nil {
+						gossipService.BroadcastPayload(gossip.MsgEndpoints, data)
+					}
+				}
+			}
+		}
+	}()
+	if selfIsRelay {
+		fmt.Println("  Relay: forwarding between peers that cannot reach each other")
 	}
 
 	fmt.Println("  Mesh services initialized")

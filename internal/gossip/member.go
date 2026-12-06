@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -149,6 +150,11 @@ type MemberList struct {
 	// m.Certificate is a valid mesh certificate whose contents match m's
 	// identity fields and returns when that certificate was issued.
 	verify func(m *Member) (issued time.Time, err error)
+
+	// needCert is set when a record was turned away for lack of a
+	// certificate, so the gossip layer can fetch certificates from the
+	// sender of the message that carried it.
+	needCert atomic.Bool
 }
 
 // sameIdentity reports whether two records describe the same identity: the
@@ -306,6 +312,9 @@ func (ml *MemberList) merge(m *Member, trusted bool) bool {
 			}
 			m.trusted, m.certIssued = true, issued
 		case !exists || !existing.trusted || !sameIdentity(existing, m):
+			// We were told about an identity we cannot vouch for. Whoever
+			// told us may hold its certificate: ask (see Gossip.handleMessage).
+			ml.needCert.Store(true)
 			return false
 		default:
 			m.Certificate, m.trusted, m.certIssued = existing.Certificate, true, existing.certIssued

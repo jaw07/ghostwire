@@ -128,3 +128,29 @@ func TestSortRulesStable(t *testing.T) {
 		t.Errorf("order = %s, want cab", got)
 	}
 }
+
+// A relay decides transit traffic by the two peers involved, not by its own
+// roles, and keeps that verdict separate from its own ingress/egress ones.
+func TestCheckPacketForward(t *testing.T) {
+	e := cacheTestEnforcer(t, []string{"admin", "relay"}) // the relay itself
+	op1 := netip.MustParseAddr("10.100.0.10")
+	op2 := netip.MustParseAddr("10.100.0.11")
+	sensor := netip.MustParseAddr("10.100.0.12")
+	e.RegisterPeer(&PeerInfo{NodeID: "op1", Roles: []string{"operator"}, MeshIP: op1})
+	e.RegisterPeer(&PeerInfo{NodeID: "op2", Roles: []string{"operator"}, MeshIP: op2})
+	e.RegisterPeer(&PeerInfo{NodeID: "sensor", Roles: []string{"sensor"}, MeshIP: sensor})
+
+	for i := 0; i < 2; i++ { // second pass exercises the cache
+		if got := e.CheckPacket(udpPacket(op1, op2, 5600), "forward"); got != VerdictAllow {
+			t.Fatalf("operator -> operator transit: got %v, want allow", got)
+		}
+		// A sensor may only send to collectors/admins; relaying must not widen that.
+		if got := e.CheckPacket(udpPacket(sensor, op1, 5600), "forward"); got != VerdictDrop {
+			t.Fatalf("sensor -> operator transit: got %v, want drop", got)
+		}
+		// From an address no registered peer owns.
+		if got := e.CheckPacket(udpPacket(netip.MustParseAddr("10.100.0.99"), op1, 5600), "forward"); got != VerdictDrop {
+			t.Fatalf("unknown source transit: got %v, want drop", got)
+		}
+	}
+}

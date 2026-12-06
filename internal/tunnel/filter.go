@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"net/netip"
 	"sync/atomic"
 
 	"golang.zx2c4.com/wireguard/tun"
@@ -9,9 +10,11 @@ import (
 // PacketFilter decides whether an IP packet may traverse the data path.
 //
 // direction is "egress" for packets read from the local TUN (outbound, this
-// node is the source) and "ingress" for packets received from a peer that are
-// about to be written to the local TUN. It mirrors the direction argument of
-// policy.Enforcer.CheckPacket so the enforcer can be adapted directly.
+// node is the source), "ingress" for packets received from a peer that are
+// about to be written to the local TUN, and "forward" for packets a relay
+// node received from one peer and is about to send on to another. It mirrors
+// the direction argument of policy.Enforcer.CheckPacket so the enforcer can be
+// adapted directly.
 type PacketFilter interface {
 	Allow(packet []byte, direction string) bool
 }
@@ -24,6 +27,9 @@ type PacketFilter interface {
 type filteredTUN struct {
 	tun.Device
 	filter atomic.Pointer[filterHolder]
+
+	// relay is non-nil on a node that forwards between peers (see relay.go).
+	relay *relayState
 }
 
 // filterHolder boxes a PacketFilter so it can be stored in an atomic.Pointer
@@ -34,6 +40,22 @@ type filterHolder struct {
 
 func newFilteredTUN(dev tun.Device) *filteredTUN {
 	return &filteredTUN{Device: dev}
+}
+
+// newRelayTUN is newFilteredTUN for a relay node: packets arriving from one
+// peer for another mesh address are turned around instead of delivered.
+func newRelayTUN(dev tun.Device, local netip.Addr, prefix netip.Prefix) *filteredTUN {
+	f := &filteredTUN{Device: dev, relay: newRelayState(local, prefix)}
+	go f.pump()
+	return f
+}
+
+// Close stops the relay pump (if any) and closes the underlying device.
+func (f *filteredTUN) Close() error {
+	if f.relay != nil {
+		f.relay.once.Do(func() { close(f.relay.closed) })
+	}
+	return f.Device.Close()
 }
 
 // SetFilter installs (or clears, with nil) the active packet filter.
@@ -57,6 +79,9 @@ func (f *filteredTUN) current() PacketFilter {
 // applications) and drops any the filter denies, compacting the survivors to
 // the front of bufs/sizes so the returned count reflects only allowed packets.
 func (f *filteredTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	if f.relay != nil {
+		return f.readRelay(bufs, sizes, offset)
+	}
 	n, err := f.Device.Read(bufs, sizes, offset)
 	if err != nil || n == 0 {
 		return n, err
@@ -86,13 +111,21 @@ func (f *filteredTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) 
 // packets as consumed (wireguard-go ignores the returned count on write).
 func (f *filteredTUN) Write(bufs [][]byte, offset int) (int, error) {
 	filter := f.current()
-	if filter == nil {
+	if filter == nil && f.relay == nil {
 		return f.Device.Write(bufs, offset)
 	}
 
 	w := 0
 	for i := range bufs {
-		if filter.Allow(bufs[i][offset:], "ingress") {
+		pkt := bufs[i][offset:]
+		if f.relay != nil && f.relay.isTransit(pkt) {
+			// For another peer: forward it, never deliver it locally.
+			if filter == nil || filter.Allow(pkt, "forward") {
+				f.relay.forward(pkt)
+			}
+			continue
+		}
+		if filter == nil || filter.Allow(pkt, "ingress") {
 			bufs[w] = bufs[i]
 			w++
 		}
