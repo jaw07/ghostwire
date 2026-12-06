@@ -32,6 +32,16 @@ type RenewalConfig struct {
 
 	// RetryBackoff is the initial backoff between retries
 	RetryBackoff time.Duration
+
+	// HTTPClient sends the renewal request. The admin's TLS certificate is
+	// issued by the mesh CA, not a public one, so the caller supplies a
+	// client that pins that CA. Nil falls back to the default client.
+	HTTPClient *http.Client
+
+	// Verify checks a certificate the admin returned before it is installed
+	// (issued by the mesh CA, for this node, for this key). Nil skips the
+	// check.
+	Verify func(newCert *x509.Certificate) error
 }
 
 // DefaultRenewalConfig returns default renewal configuration
@@ -50,6 +60,7 @@ type RenewalRequest struct {
 	CurrentCertHash string `json:"current_cert_hash"` // SHA-256 of current cert
 	PublicKey       string `json:"public_key"`        // Base64 Ed25519 public key
 	CSR             string `json:"csr,omitempty"`     // Optional CSR
+	Certificate     string `json:"certificate"`       // PEM of the certificate being renewed
 	Nonce           string `json:"nonce"`             // Random nonce for replay prevention
 	Timestamp       int64  `json:"timestamp"`
 	Signature       string `json:"signature"` // Signed with current key
@@ -233,13 +244,13 @@ func (rs *RenewalService) doRenewal() error {
 		NodeID:          extractNodeID(cert),
 		CurrentCertHash: certFingerprint(cert),
 		PublicKey:       base64.StdEncoding.EncodeToString(privateKey.Public().(ed25519.PublicKey)),
+		Certificate:     string(CertificateToPEM(cert)),
 		Nonce:           nonce,
 		Timestamp:       time.Now().Unix(),
 	}
 
 	// Sign the request (includes nonce)
-	signData := []byte(fmt.Sprintf("%s:%s:%s:%d", req.NodeID, req.CurrentCertHash, req.Nonce, req.Timestamp))
-	signature := ed25519.Sign(privateKey, signData)
+	signature := ed25519.Sign(privateKey, RenewalSigningInput(req))
 	req.Signature = base64.StdEncoding.EncodeToString(signature)
 
 	// Send request
@@ -257,8 +268,9 @@ func (rs *RenewalService) doRenewal() error {
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{
-		Timeout: 30 * time.Second,
+	client := rs.cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -287,6 +299,16 @@ func (rs *RenewalService) doRenewal() error {
 		return fmt.Errorf("parse certificate: %w", err)
 	}
 
+	// Never install a certificate we cannot vouch for.
+	if newPub, ok := newCert.PublicKey.(ed25519.PublicKey); !ok || !newPub.Equal(privateKey.Public()) {
+		return fmt.Errorf("renewed certificate is for a different key")
+	}
+	if rs.cfg.Verify != nil {
+		if err := rs.cfg.Verify(newCert); err != nil {
+			return fmt.Errorf("renewed certificate rejected: %w", err)
+		}
+	}
+
 	// Update certificate
 	rs.mu.Lock()
 	rs.cert = newCert
@@ -302,6 +324,17 @@ func (rs *RenewalService) doRenewal() error {
 	return nil
 }
 
+// RenewalSigningInput is the byte string a renewal request's signature
+// covers. Client and server both build it from the request.
+func RenewalSigningInput(req *RenewalRequest) []byte {
+	return []byte(fmt.Sprintf("ghostwire-renew-v1:%s:%s:%s:%d", req.NodeID, req.CurrentCertHash, req.Nonce, req.Timestamp))
+}
+
+// CertFingerprint returns the hex SHA-256 of a certificate's DER encoding.
+func CertFingerprint(cert *x509.Certificate) string {
+	return certFingerprint(cert)
+}
+
 func extractNodeID(cert *x509.Certificate) string {
 	// Extract node ID from certificate subject
 	if cert.Subject.CommonName != "" {
@@ -313,164 +346,4 @@ func extractNodeID(cert *x509.Certificate) string {
 func certFingerprint(cert *x509.Certificate) string {
 	hash := sha256.Sum256(cert.Raw)
 	return base64.StdEncoding.EncodeToString(hash[:])
-}
-
-// RenewalHandler handles renewal requests on the admin side
-type RenewalHandler struct {
-	ca         *CertificateAuthority
-	nodeCerts  map[string]*x509.Certificate // nodeID -> current cert
-	seenNonces map[string]int64             // nonce -> expiry unix timestamp
-	mu         sync.RWMutex
-}
-
-// NewRenewalHandler creates a renewal handler for admin nodes
-func NewRenewalHandler(ca *CertificateAuthority) *RenewalHandler {
-	return &RenewalHandler{
-		ca:        ca,
-		nodeCerts: make(map[string]*x509.Certificate),
-	}
-}
-
-// RegisterNodeCert registers (or updates) a node's current certificate for renewal verification
-func (rh *RenewalHandler) RegisterNodeCert(nodeID string, cert *x509.Certificate) {
-	rh.mu.Lock()
-	defer rh.mu.Unlock()
-	rh.nodeCerts[nodeID] = cert
-}
-
-// HandleRenewal processes a renewal request
-func (rh *RenewalHandler) HandleRenewal(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	var req RenewalRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
-	}
-
-	// Verify timestamp is recent (within 5 minutes)
-	if abs(time.Now().Unix()-req.Timestamp) > 300 {
-		http.Error(w, "request expired", http.StatusBadRequest)
-		return
-	}
-
-	// Reject empty nonce
-	if req.Nonce == "" {
-		http.Error(w, "missing nonce", http.StatusBadRequest)
-		return
-	}
-
-	// Reject replayed nonce
-	rh.mu.Lock()
-	if rh.seenNonces == nil {
-		rh.seenNonces = make(map[string]int64)
-	}
-	now := time.Now().Unix()
-	// Prune expired nonces
-	for k, exp := range rh.seenNonces {
-		if now > exp {
-			delete(rh.seenNonces, k)
-		}
-	}
-	if _, seen := rh.seenNonces[req.Nonce]; seen {
-		rh.mu.Unlock()
-		http.Error(w, "replayed request", http.StatusBadRequest)
-		return
-	}
-	rh.seenNonces[req.Nonce] = now + 300 // 5 minute TTL
-	rh.mu.Unlock()
-
-	// Look up the node's current certificate to verify ownership
-	rh.mu.RLock()
-	currentCert, known := rh.nodeCerts[req.NodeID]
-	rh.mu.RUnlock()
-
-	if !known || currentCert == nil {
-		http.Error(w, "unknown node", http.StatusUnauthorized)
-		return
-	}
-
-	// Verify the request is signed with the key from the node's current certificate
-	registeredPubKey, ok := currentCert.PublicKey.(ed25519.PublicKey)
-	if !ok {
-		http.Error(w, "invalid certificate key type", http.StatusInternalServerError)
-		return
-	}
-
-	sigBytes, err := base64.StdEncoding.DecodeString(req.Signature)
-	if err != nil {
-		http.Error(w, "invalid signature", http.StatusBadRequest)
-		return
-	}
-
-	signData := []byte(fmt.Sprintf("%s:%s:%s:%d", req.NodeID, req.CurrentCertHash, req.Nonce, req.Timestamp))
-	if !ed25519.Verify(registeredPubKey, signData, sigBytes) {
-		http.Error(w, "signature verification failed", http.StatusUnauthorized)
-		return
-	}
-
-	// Verify the cert hash matches the registered certificate
-	expectedHash := certFingerprint(currentCert)
-	if req.CurrentCertHash != expectedHash {
-		http.Error(w, "certificate hash mismatch", http.StatusUnauthorized)
-		return
-	}
-
-	// Extract roles and other attributes from the current certificate
-	currentExt, err := ParseExtensions(currentCert.Extensions)
-	if err != nil {
-		http.Error(w, "failed to parse current certificate extensions", http.StatusInternalServerError)
-		return
-	}
-
-	// Issue new certificate preserving roles from the current cert
-	certReq := &NodeCertRequest{
-		NodeID:          req.NodeID,
-		PublicKey:       registeredPubKey,
-		Roles:           currentExt.Roles,
-		AllowedNetworks: currentExt.AllowedNetworks,
-		Compartment:     currentExt.Compartment,
-		WireGuardPubKey: currentExt.WireGuardPubKey,
-		Validity:        24 * time.Hour,
-	}
-	// A cert issued without an IP SAN has an empty IPAddresses; indexing it
-	// would panic the renewal handler on an otherwise-valid request.
-	if len(currentCert.IPAddresses) > 0 {
-		certReq.MeshIP = currentCert.IPAddresses[0]
-	}
-
-	newCert, _, err := rh.ca.IssueCertificate(certReq)
-	if err != nil {
-		http.Error(w, "certificate issuance failed", http.StatusInternalServerError)
-		return
-	}
-
-	// Update the registered cert for this node
-	rh.mu.Lock()
-	rh.nodeCerts[req.NodeID] = newCert
-	rh.mu.Unlock()
-
-	// Encode certificate
-	certPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: newCert.Raw,
-	})
-
-	resp := &RenewalResponse{
-		Certificate: string(certPEM),
-		ExpiresAt:   newCert.NotAfter.Unix(),
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
-}
-
-func abs(n int64) int64 {
-	if n < 0 {
-		return -n
-	}
-	return n
 }

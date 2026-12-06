@@ -147,6 +147,29 @@ func startDaemon(configDir string, foreground bool) error {
 		}
 	}
 
+	renewThreshold := meshConfig.CertRenewalThreshold
+	if renewThreshold <= 0 {
+		renewThreshold = 6 * time.Hour
+	}
+
+	// The admin holds the CA and renews its own certificate. Do it before the
+	// validity check below: admin certificates live 24 hours like any other.
+	if isAdmin {
+		ca, err := pki.LoadCertificateAuthority([]byte(adminConfig.CACertChain), []byte(adminConfig.CAPrivateKey))
+		if err != nil {
+			return fmt.Errorf("load CA: %w", err)
+		}
+		changed, err := api.ReissueAdminCert(ca, adminConfig, renewThreshold)
+		if err != nil {
+			fmt.Printf("Warning: could not renew admin certificate: %v\n", err)
+		} else if changed {
+			if err := loader.SaveAdminConfig(adminConfig, passphrase); err != nil {
+				return fmt.Errorf("save renewed admin certificate: %w", err)
+			}
+			fmt.Println("Admin certificate renewed")
+		}
+	}
+
 	// Display config summary
 	fmt.Printf("  Mesh:       %s\n", meshConfig.MeshName)
 	fmt.Printf("  Node ID:    %s\n", meshConfig.NodeID)
@@ -166,14 +189,22 @@ func startDaemon(configDir string, foreground bool) error {
 			if err == nil {
 				now := time.Now()
 				if now.After(cert.NotAfter) {
-					return fmt.Errorf("node certificate has expired (expired %s)\nAdmin nodes should auto-renew; other nodes need to rejoin", cert.NotAfter.Format(time.RFC3339))
+					// Within the grace period the certificate still identifies
+					// this node to the mesh and can be renewed once the tunnel
+					// is up; past it, only re-enrollment helps.
+					if isAdmin || now.Sub(cert.NotAfter) > pki.ExpiryGrace {
+						return fmt.Errorf("node certificate has expired (expired %s)\nAsk the admin for a token created for this node's name and rejoin", cert.NotAfter.Format(time.RFC3339))
+					}
+					fmt.Printf("WARNING: Certificate expired %s ago; renewing once the mesh is reachable\n", now.Sub(cert.NotAfter).Round(time.Minute))
 				}
 				if now.Before(cert.NotBefore) {
 					return fmt.Errorf("node certificate is not yet valid (valid from %s)", cert.NotBefore.Format(time.RFC3339))
 				}
 
 				remaining := time.Until(cert.NotAfter)
-				if remaining < meshConfig.CertRenewalThreshold {
+				if remaining <= 0 {
+					// already reported above
+				} else if remaining < meshConfig.CertRenewalThreshold {
 					fmt.Printf("WARNING: Certificate expires in %s, renewal recommended\n", remaining.Round(time.Minute))
 				} else {
 					fmt.Printf("Certificate valid for %s\n", remaining.Round(time.Hour))
@@ -303,7 +334,27 @@ func startDaemon(configDir string, foreground bool) error {
 	}
 
 	// Initialize gossip protocol
+	// Certificate-bound membership: a peer's node ID, WireGuard key, mesh IP
+	// and roles are accepted from gossip only when backed by a certificate
+	// from the mesh CA. Without it, anyone holding the shared mesh secret
+	// could introduce a peer or claim another node's identity or roles.
+	// GHOSTWIRE_GOSSIP_CERTS=0 turns it off (only for a mesh that still has
+	// nodes on a build that does not send certificates).
+	var verifyMember func(*gossip.Member) (time.Time, error)
+	verifier, caCert, verr := meshVerifier(meshConfig)
+	selfMember.Certificate = certForGossip(meshConfig.NodeCertificate)
+	switch {
+	case os.Getenv("GHOSTWIRE_GOSSIP_CERTS") == "0":
+		fmt.Println("  Gossip membership: mesh secret only (GHOSTWIRE_GOSSIP_CERTS=0)")
+	case verr != nil || selfMember.Certificate == "":
+		fmt.Printf("  Warning: gossip membership is not certificate-bound: %v\n", verr)
+	default:
+		verifyMember = memberVerifier(verifier)
+		fmt.Println("  Gossip membership: certificate-bound")
+	}
+
 	gossipCfg := &gossip.Config{
+		VerifyMember:     verifyMember,
 		BindAddr:         ":" + gossipPort,
 		GossipInterval:   1 * time.Second,
 		ProbeInterval:    2 * time.Second,
@@ -538,6 +589,42 @@ func startDaemon(configDir string, foreground bool) error {
 		func(m *gossip.Member) {
 			routeTable.UpdateFromGossip(gossipService.Members())
 			updateGUIPeers()
+
+			// A node that re-enrolled comes back with a new WireGuard key
+			// (and possibly new roles). Follow it: otherwise the tunnel keeps
+			// the old key and the node is unreachable until a restart.
+			if m.NodeID == meshConfig.NodeID {
+				return
+			}
+			keyBytes, err := base64.StdEncoding.DecodeString(m.PublicKey)
+			if err != nil || len(keyBytes) != 32 {
+				return
+			}
+			var pubKey [32]byte
+			copy(pubKey[:], keyBytes)
+			existing, known := dev.GetPeer(m.NodeID)
+			if !known || existing.PublicKey == pubKey {
+				return
+			}
+			if err := dev.RemovePeer(m.NodeID); err != nil {
+				return
+			}
+			ep := ""
+			if len(m.Endpoints) > 0 {
+				if h, _, splitErr := net.SplitHostPort(m.Endpoints[0]); splitErr == nil {
+					ep = net.JoinHostPort(h, transportPort)
+				}
+			}
+			dev.RegisterKnockPeer(keyBytes)
+			if err := dev.AddPeer(tunnel.NewPeer(&tunnel.PeerConfig{
+				NodeID: m.NodeID, PublicKey: pubKey, MeshIP: m.MeshIP,
+				Endpoints: []string{ep}, PersistentKeepalive: 25, Roles: m.Roles,
+			})); err != nil {
+				fmt.Printf("  Warning: could not re-add peer %s with its new key: %v\n", m.NodeID, err)
+				return
+			}
+			enforcer.RegisterPeer(&policy.PeerInfo{NodeID: m.NodeID, Roles: m.Roles, MeshIP: m.MeshIP})
+			fmt.Printf("  Peer re-keyed: %s\n", m.NodeID)
 		},
 	)
 
@@ -568,12 +655,23 @@ func startDaemon(configDir string, foreground bool) error {
 					if edKey, ok := pkcsKey.(ed25519.PrivateKey); ok {
 						renewalCfg := pki.DefaultRenewalConfig()
 						renewalCfg.RenewalThreshold = meshConfig.CertRenewalThreshold
-						// Find admin endpoint from peers
-						for _, peer := range meshConfig.Peers {
-							for _, role := range peer.Roles {
-								if role == "admin" && len(peer.Endpoints) > 0 && renewalCfg.AdminEndpoint == "" {
-									renewalCfg.AdminEndpoint = "https://" + peer.Endpoints[0]
+						// Renewal goes to the admin's enrollment server through
+						// the tunnel, over TLS pinned to the mesh CA.
+						renewalCfg.AdminEndpoint = adminRenewalURL(meshConfig)
+						if caCert != nil {
+							renewalCfg.HTTPClient = meshPinnedClient(caCert)
+						}
+						if verifier != nil {
+							nodeID := meshConfig.NodeID
+							renewalCfg.Verify = func(c *x509.Certificate) error {
+								p, err := verifier.VerifyCertificate(c)
+								if err != nil {
+									return err
 								}
+								if p.NodeID != nodeID {
+									return fmt.Errorf("certificate is for node %q", p.NodeID)
+								}
+								return nil
 							}
 						}
 
@@ -583,7 +681,13 @@ func startDaemon(configDir string, foreground bool) error {
 								fmt.Println("  Certificate renewed successfully")
 								// Update config with new certificate
 								meshConfig.NodeCertificate = certPEM
-								loader.SaveConfig(meshConfig, passphrase)
+								if err := loader.SaveConfig(meshConfig, passphrase); err != nil {
+									fmt.Printf("  Warning: could not save renewed certificate: %v\n", err)
+								}
+								// Announce it: peers verify membership against it.
+								gossipService.Members().UpdateSelf(func(self *gossip.Member) {
+									self.Certificate = certForGossip(certPEM)
+								})
 							},
 							func(err error) {
 								fmt.Printf("  Certificate renewal failed: %v\n", err)
@@ -703,6 +807,28 @@ func startDaemon(configDir string, foreground bool) error {
 		go func() {
 			if err := enrollServer.Start(); err != nil {
 				fmt.Printf("Enrollment server error: %v\n", err)
+			}
+		}()
+
+		// Keep the admin's own certificate fresh while the daemon runs.
+		go func() {
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+				certPEM, err := enrollServer.RenewAdminCert(renewThreshold)
+				if err != nil {
+					fmt.Printf("  Admin certificate renewal failed: %v\n", err)
+				} else if certPEM != "" {
+					fmt.Println("  Admin certificate renewed")
+					gossipService.Members().UpdateSelf(func(self *gossip.Member) {
+						self.Certificate = certForGossip(certPEM)
+					})
+				}
 			}
 		}()
 

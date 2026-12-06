@@ -68,6 +68,19 @@ type Member struct {
 
 	// Metadata is arbitrary key-value data about the node
 	Metadata map[string]string
+
+	// Certificate is the node's CA-signed certificate (base64 DER). It is what
+	// makes the identity fields of this record (NodeID, PublicKey, MeshIP,
+	// Roles) trustworthy; the gossip HMAC only proves the sender holds the
+	// shared mesh secret. It is carried in sync messages, not in every ping.
+	Certificate string `json:"Certificate,omitempty"`
+
+	// trusted marks a stored record whose identity has been established,
+	// either by a verified certificate or because it came from this node's
+	// own configuration. certIssued is the verified certificate's NotBefore
+	// (zero for configuration-trusted records).
+	trusted    bool
+	certIssued time.Time
 }
 
 // Clone creates a deep copy of the member
@@ -81,6 +94,9 @@ func (m *Member) Clone() *Member {
 		LastSeen:    m.LastSeen,
 		RTT:         m.RTT,
 		Transport:   m.Transport,
+		Certificate: m.Certificate,
+		trusted:     m.trusted,
+		certIssued:  m.certIssued,
 	}
 
 	clone.Endpoints = make([]string, len(m.Endpoints))
@@ -128,6 +144,38 @@ type MemberList struct {
 	// onRefute is called with the local member after it raised its
 	// incarnation to refute a suspect/dead rumor about itself.
 	onRefute func(*Member)
+
+	// verify, when set, turns on certificate-bound membership. It checks that
+	// m.Certificate is a valid mesh certificate whose contents match m's
+	// identity fields and returns when that certificate was issued.
+	verify func(m *Member) (issued time.Time, err error)
+}
+
+// sameIdentity reports whether two records describe the same identity: the
+// fields a certificate binds. State, incarnation, endpoints and timing are
+// not part of it.
+func sameIdentity(a, b *Member) bool {
+	if a.NodeID != b.NodeID || a.PublicKey != b.PublicKey || a.MeshIP != b.MeshIP || len(a.Roles) != len(b.Roles) {
+		return false
+	}
+	for i := range a.Roles {
+		if a.Roles[i] != b.Roles[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// MergeTrusted merges a record whose identity this node already trusts
+// without a certificate: a peer from its own configuration, which the admin
+// delivered over the CA-pinned enrollment channel.
+func (ml *MemberList) MergeTrusted(m *Member) bool {
+	if m == nil {
+		return false
+	}
+	t := m.Clone()
+	t.trusted = true
+	return ml.merge(t, true)
 }
 
 // maxIncarnation bounds accepted incarnation numbers. Refutation needs room to
@@ -204,7 +252,10 @@ func (ml *MemberList) Merge(m *Member) bool {
 	if m == nil {
 		return false
 	}
+	return ml.merge(m, false)
+}
 
+func (ml *MemberList) merge(m *Member, trusted bool) bool {
 	ml.mu.Lock()
 	defer ml.mu.Unlock()
 
@@ -231,6 +282,52 @@ func (ml *MemberList) Merge(m *Member) bool {
 	}
 
 	existing, exists := ml.members[m.NodeID]
+
+	// Certificate-bound membership. A record's identity is accepted only if
+	// it comes with a certificate that vouches for it, or if it restates an
+	// identity already established for that node. Anyone holding the mesh
+	// secret can still report state (alive/suspect/dead) and endpoints, but
+	// can no longer introduce a node, or change a node's key, mesh IP or
+	// roles.
+	if ml.verify != nil && !trusted {
+		m = m.Clone() // carries the trust fields set below; never mutate the caller's
+		m.trusted, m.certIssued = false, time.Time{}
+		switch {
+		case m.Certificate != "":
+			issued, err := ml.verify(m)
+			if err != nil {
+				return false
+			}
+			// A node's identity changes only by re-enrollment, which issues
+			// a newer certificate. An older certificate that is still valid
+			// must not be able to switch the identity back.
+			if exists && existing.trusted && !sameIdentity(existing, m) && !issued.After(existing.certIssued) {
+				return false
+			}
+			m.trusted, m.certIssued = true, issued
+		case !exists || !existing.trusted || !sameIdentity(existing, m):
+			return false
+		default:
+			m.Certificate, m.trusted, m.certIssued = existing.Certificate, true, existing.certIssued
+		}
+
+		// A certificate is news in itself, whatever the incarnation: attach
+		// it to a record we only trusted from configuration, or replace the
+		// identity when the node re-enrolled (its incarnation restarts at 0).
+		if exists && m.Certificate != "" && m.Incarnation <= existing.Incarnation {
+			if !sameIdentity(existing, m) {
+				m.Incarnation = existing.Incarnation
+				ml.members[m.NodeID] = m.Clone()
+				if ml.onUpdate != nil {
+					go ml.onUpdate(m.Clone())
+				}
+				return true
+			}
+			if existing.Certificate != m.Certificate && !m.certIssued.Before(existing.certIssued) {
+				existing.Certificate, existing.trusted, existing.certIssued = m.Certificate, true, m.certIssued
+			}
+		}
+	}
 
 	// New member. Callbacks run in goroutines, so hand them a Clone — never the
 	// caller's m (mutated as the receive loop ranges the message) nor a pointer

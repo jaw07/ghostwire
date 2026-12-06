@@ -38,6 +38,14 @@ type Config struct {
 
 	// MeshSecret is used to authenticate gossip messages
 	MeshSecret []byte
+
+	// VerifyMember, when set, enables certificate-bound membership: a
+	// member's identity (node ID, WireGuard key, mesh IP, roles) is accepted
+	// only when backed by a certificate this function approves. It must check
+	// that m.Certificate is a valid mesh certificate and that its contents
+	// match m, and return the certificate's issue time. Nil leaves membership
+	// authenticated by the mesh secret alone.
+	VerifyMember func(m *Member) (issued time.Time, err error)
 }
 
 // DefaultConfig returns default gossip configuration
@@ -78,6 +86,10 @@ type Message struct {
 	Timestamp int64           `json:"ts"`
 	HMAC      []byte          `json:"hmac,omitempty"`
 	Payload   json.RawMessage `json:"payload,omitempty"`
+
+	// withCerts keeps member certificates on the outgoing message (sync
+	// messages only); it is not part of the wire format.
+	withCerts bool
 }
 
 // Gossip implements the SWIM gossip protocol
@@ -108,6 +120,10 @@ type Gossip struct {
 	seenMsgs   map[uint64]int64 // hash -> expiry unix nano
 	seenMsgsMu sync.Mutex
 
+	// certSyncs rate-limits certificate fetches per source address.
+	certSyncs   map[string]time.Time
+	certSyncsMu sync.Mutex
+
 	stopOnce   sync.Once
 	probeTicks uint64 // probe rounds so far; every few rounds re-check a non-alive member
 
@@ -137,6 +153,12 @@ func New(cfg *Config, self *Member) (*Gossip, error) {
 		ackCh:     make(map[uint64]chan *Message),
 		suspicion: make(map[string]*time.Timer),
 		seenMsgs:  make(map[uint64]int64),
+	}
+
+	// Certificate-bound membership (see MemberList.merge).
+	if cfg.VerifyMember != nil {
+		ml.verify = cfg.VerifyMember
+		g.certSyncs = make(map[string]time.Time)
 	}
 
 	// When we refute a rumor about ourselves, push the new incarnation out
@@ -190,7 +212,7 @@ func (g *Gossip) Members() *MemberList {
 // Join adds bootstrap peers to the member list
 func (g *Gossip) Join(peers []*Member) error {
 	for _, peer := range peers {
-		g.members.Merge(peer)
+		g.members.MergeTrusted(peer)
 	}
 
 	// Sync with each peer
@@ -350,6 +372,15 @@ func (g *Gossip) receiveLoop() {
 }
 
 func (g *Gossip) handleMessage(msg *Message, from net.Addr) {
+	// With certificate-bound membership a node we have no trusted record for
+	// cannot be admitted from a ping: ask it for a sync, which carries
+	// certificates (and gives it ours).
+	if g.certSyncs != nil && msg.Type != MsgSync && msg.Type != MsgSyncResp && msg.From != g.self.NodeID {
+		if rec := g.members.Get(msg.From); rec == nil || !rec.trusted {
+			g.requestCertificates(from)
+		}
+	}
+
 	switch msg.Type {
 	case MsgPing:
 		g.handlePing(msg, from)
@@ -463,7 +494,31 @@ func (g *Gossip) handleAck(msg *Message) {
 	}
 }
 
+// requestCertificates sends a certificate-bearing sync to addr, at most once
+// every few seconds per address.
+func (g *Gossip) requestCertificates(addr net.Addr) {
+	key := addr.String()
+	now := time.Now()
+	g.certSyncsMu.Lock()
+	if last, ok := g.certSyncs[key]; ok && now.Sub(last) < 3*time.Second {
+		g.certSyncsMu.Unlock()
+		return
+	}
+	if len(g.certSyncs) > 4096 {
+		g.certSyncs = make(map[string]time.Time)
+	}
+	g.certSyncs[key] = now
+	g.certSyncsMu.Unlock()
+
+	g.syncWith(key)
+}
+
 func (g *Gossip) handleSync(msg *Message, from net.Addr) {
+	// A sync request introduces its sender (with its certificate).
+	for _, m := range msg.Members {
+		g.members.Merge(m)
+	}
+
 	// NOTE: a digest-based fast path (skip the member list when states agree)
 	// is not possible with the current computeDigest, which hashes only the
 	// LOCAL member set excluding self — so two nodes' digests never match even
@@ -478,6 +533,10 @@ func (g *Gossip) handleSync(msg *Message, from net.Addr) {
 		From:      g.self.NodeID,
 		Members:   all,
 		Timestamp: time.Now().UnixNano(),
+		// Certificates go out only in answer to an explicit sync (one that
+		// carries the requester's own record), not to the every-second
+		// digest round, to keep routine traffic small.
+		withCerts: len(msg.Members) > 0,
 	}
 
 	g.sendTo(resp, from)
@@ -784,6 +843,7 @@ func (g *Gossip) syncWith(endpoint string) {
 		From:      g.self.NodeID,
 		Members:   []*Member{g.members.Self()},
 		Timestamp: time.Now().UnixNano(),
+		withCerts: true,
 	}
 
 	g.sendTo(sync, addr)
@@ -801,6 +861,23 @@ func (g *Gossip) computeDigest() []byte {
 }
 
 func (g *Gossip) sendTo(msg *Message, addr net.Addr) error {
+	// Certificates ride only on sync messages. Everything else is sent with
+	// them stripped so pings and acks stay within a single packet. (Work on a
+	// copy: the same message may be queued for other recipients.)
+	if !msg.withCerts {
+		out := *msg
+		out.Members = make([]*Member, len(msg.Members))
+		for i, m := range msg.Members {
+			if m != nil && m.Certificate != "" {
+				c := m.Clone()
+				c.Certificate = ""
+				m = c
+			}
+			out.Members[i] = m
+		}
+		msg = &out
+	}
+
 	if len(g.cfg.MeshSecret) > 0 {
 		g.signHMAC(msg)
 	}

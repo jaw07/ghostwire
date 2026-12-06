@@ -34,6 +34,10 @@ type EnrollmentServer struct {
 
 	limiter *enrollLimiter
 
+	// Renewal replay cache: nonces of accepted renewal requests.
+	renewMu     sync.Mutex
+	renewNonces map[string]time.Time
+
 	server   *http.Server
 	listener net.Listener
 }
@@ -132,6 +136,7 @@ func NewEnrollmentServer(cfg *ServerConfig) (*EnrollmentServer, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/enroll", s.handleEnroll)
+	mux.HandleFunc("/renew", s.handleRenew)
 	mux.HandleFunc("/health", s.handleHealth)
 
 	// TLS 1.3 required. Client certificates are not required for enrollment
@@ -429,6 +434,202 @@ func validNodeName(name string) bool {
 		}
 	}
 	return true
+}
+
+// ReissueAdminCert gives the admin node a fresh certificate when its current
+// one is missing, expired, or within threshold of expiring. The admin holds
+// the CA, so it renews itself; nothing else does, and without this an admin
+// node could not start a day after `init`. It reports whether adminConfig was
+// changed (the caller persists it).
+func ReissueAdminCert(ca *pki.CertificateAuthority, adminConfig *config.AdminConfig, threshold time.Duration) (bool, error) {
+	block, _ := pem.Decode([]byte(adminConfig.NodeCertificate))
+	if block == nil {
+		return false, fmt.Errorf("admin config has no node certificate")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return false, fmt.Errorf("parse admin certificate: %w", err)
+	}
+	if time.Until(cert.NotAfter) > threshold {
+		return false, nil
+	}
+	pub, ok := cert.PublicKey.(ed25519.PublicKey)
+	if !ok {
+		return false, fmt.Errorf("admin certificate does not use an Ed25519 key")
+	}
+	ext, err := pki.ParseExtensions(cert.Extensions)
+	if err != nil {
+		return false, fmt.Errorf("parse admin certificate extensions: %w", err)
+	}
+	var meshIP net.IP
+	if len(cert.IPAddresses) > 0 {
+		meshIP = cert.IPAddresses[0]
+	}
+	newCert, _, err := ca.IssueCertificate(&pki.NodeCertRequest{
+		NodeID:          ext.NodeID,
+		Roles:           ext.Roles,
+		AllowedNetworks: ext.AllowedNetworks,
+		Compartment:     ext.Compartment,
+		PublicKey:       pub,
+		WireGuardPubKey: ext.WireGuardPubKey,
+		MeshIP:          meshIP,
+	})
+	if err != nil {
+		return false, fmt.Errorf("reissue admin certificate: %w", err)
+	}
+	adminConfig.NodeCertificate = string(pki.CertificateToPEM(newCert))
+	return true, nil
+}
+
+// RenewAdminCert reissues the running admin's certificate if it is within
+// threshold of expiry and persists the config. It returns the new certificate
+// PEM, or "" if nothing changed.
+func (s *EnrollmentServer) RenewAdminCert(threshold time.Duration) (string, error) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	changed, err := ReissueAdminCert(s.ca, s.adminConfig, threshold)
+	if err != nil || !changed {
+		return "", err
+	}
+	if s.saveConfig != nil {
+		if err := s.saveConfig(s.adminConfig); err != nil {
+			return "", fmt.Errorf("persist renewed admin certificate: %w", err)
+		}
+	}
+	return s.adminConfig.NodeCertificate, nil
+}
+
+// renewalSkew is how far a renewal request's timestamp may be from ours.
+const renewalSkew = 5 * time.Minute
+
+// handleRenew re-issues a node's certificate. The request carries the
+// certificate being renewed and is signed with its key, so the server needs no
+// per-node state: it checks that the certificate was issued by this CA
+// (expired by no more than pki.ExpiryGrace), that the signature is fresh and
+// unreplayed, and that the node is still a member of the mesh with the same
+// WireGuard key. That last check is what makes removal stick: a node dropped
+// from the admin's peer list, or re-enrolled under a new key, cannot renew its
+// old certificate.
+func (s *EnrollmentServer) handleRenew(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST required")
+		return
+	}
+	clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		clientIP = r.RemoteAddr
+	}
+	if s.limiter != nil && !s.limiter.allow(clientIP, time.Now()) {
+		s.writeError(w, http.StatusTooManyRequests, "rate_limited", "Too many requests")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxEnrollBodyBytes)
+	var req pki.RenewalRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON")
+		return
+	}
+
+	block, _ := pem.Decode([]byte(req.Certificate))
+	if block == nil {
+		s.writeError(w, http.StatusBadRequest, "invalid_certificate", "Missing or invalid certificate")
+		return
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid_certificate", "Missing or invalid certificate")
+		return
+	}
+
+	// Issued by this CA, for this mesh, and not expired beyond the grace.
+	peer, err := pki.NewVerifier(s.ca.RootCert, s.ca.MeshID).VerifyIdentity(cert)
+	if err != nil {
+		s.writeError(w, http.StatusForbidden, "certificate_rejected", "Certificate is not valid for renewal")
+		return
+	}
+	pub, ok := cert.PublicKey.(ed25519.PublicKey)
+	if !ok {
+		s.writeError(w, http.StatusForbidden, "certificate_rejected", "Certificate is not valid for renewal")
+		return
+	}
+
+	// Fresh and signed by the certificate's own key.
+	now := time.Now()
+	if d := now.Sub(time.Unix(req.Timestamp, 0)); d > renewalSkew || d < -renewalSkew {
+		s.writeError(w, http.StatusForbidden, "stale_request", "Request timestamp is outside the allowed window")
+		return
+	}
+	sig, err := base64.StdEncoding.DecodeString(req.Signature)
+	if err != nil || req.Nonce == "" || len(req.Nonce) > 64 ||
+		req.NodeID != peer.NodeID || req.CurrentCertHash != pki.CertFingerprint(cert) ||
+		!ed25519.Verify(pub, pki.RenewalSigningInput(&req), sig) {
+		s.writeError(w, http.StatusForbidden, "bad_signature", "Request signature is not valid")
+		return
+	}
+
+	// Replay: recorded only after the signature checks out, so an
+	// unauthenticated caller cannot fill the cache.
+	s.renewMu.Lock()
+	if s.renewNonces == nil {
+		s.renewNonces = make(map[string]time.Time)
+	}
+	for n, exp := range s.renewNonces {
+		if now.After(exp) {
+			delete(s.renewNonces, n)
+		}
+	}
+	nonceKey := peer.NodeID + "\x00" + req.Nonce
+	_, replayed := s.renewNonces[nonceKey]
+	if !replayed {
+		s.renewNonces[nonceKey] = now.Add(2 * renewalSkew)
+	}
+	s.renewMu.Unlock()
+	if replayed {
+		s.writeError(w, http.StatusForbidden, "replayed_request", "Request was already used")
+		return
+	}
+
+	// Still a member, under the same WireGuard key.
+	wgKey := base64.StdEncoding.EncodeToString(peer.WireGuardPubKey[:])
+	s.configMu.RLock()
+	member := false
+	for _, p := range s.adminConfig.Peers {
+		if p.NodeID == peer.NodeID && p.PublicKey == wgKey {
+			member = true
+			break
+		}
+	}
+	s.configMu.RUnlock()
+	if !member {
+		s.writeError(w, http.StatusForbidden, "not_a_member", "Node is not a current member of this mesh")
+		return
+	}
+
+	var meshIP net.IP
+	if len(cert.IPAddresses) > 0 {
+		meshIP = cert.IPAddresses[0]
+	}
+	newCert, _, err := s.ca.IssueCertificate(&pki.NodeCertRequest{
+		NodeID:          peer.NodeID,
+		Roles:           peer.Roles,
+		AllowedNetworks: peer.AllowedNetworks,
+		Compartment:     peer.Compartment,
+		PublicKey:       pub,
+		WireGuardPubKey: peer.WireGuardPubKey,
+		MeshIP:          meshIP,
+		Validity:        24 * time.Hour,
+	})
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "cert_issue_failed", err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(&pki.RenewalResponse{
+		Certificate: string(pki.CertificateToPEM(newCert)),
+		ExpiresAt:   newCert.NotAfter.Unix(),
+	})
 }
 
 // CreateToken generates a new enrollment token against the live, in-memory

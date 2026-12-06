@@ -79,7 +79,8 @@ Mesh
   Routing table (direct / relay): built from gossip and logged; not used for forwarding
   NAT traversal (STUN + hole punch): package exists, not wired into the daemon
   Policy engine (CEL, default-deny; observe-only unless GHOSTWIRE_POLICY_ENFORCE=1)
-  Certificate renewal: client only (see below)
+  Certificate renewal over the mesh (nodes via /renew, admin renews itself)
+  Gossip membership bound to CA-signed certificates
 Transport
   HTTPS-mimic: TLS 1.3 -> HTTP POST knock -> 101 WebSocket upgrade -> binary frames
   Direct UDP: peer-to-peer WireGuard on one mesh-wide port (lowest latency)
@@ -242,30 +243,38 @@ A node's advertised transport endpoint comes from `Transport.HTTPS.AdvertiseEndp
 
 ### Certificate renewal
 
-**Status: client only.** Non-admin nodes start a renewal service (`internal/pki/renewal.go`) that builds and signs the request below, but the admin's enrollment server currently registers only `/enroll` and `/health`, so there is no `/renew` handler to answer it. Nodes whose 24-hour certificate lapses must rejoin until the server side lands.
+Node certificates live 24 hours and are renewed automatically once fewer than `cert_renewal_threshold` (default 6 h) remain.
+
+- **Nodes** send the request below to the admin's enrollment server **through the tunnel** (the admin's mesh IP and the enrollment port), over TLS pinned to the mesh CA. The node installs the reply only if it is signed by the mesh CA, for its own node ID and its own key.
+- **The admin** holds the CA and reissues its own certificate, at startup and hourly while running.
 
 ```
 Node                                           Admin
   |                                              |
   |  nonce = random(16 bytes)                    |
-  |  sig = Sign(node_key,                        |
+  |  sig = Sign(node_key, "ghostwire-renew-v1:"  |
   |          "node_id:cert_hash:nonce:ts")       |
   |                                              |
   |-- POST /renew -----------------------------> |
-  |   {node_id, cert_hash, nonce, ts, sig}       |
+  |   {certificate, node_id, cert_hash,          |
+  |    nonce, ts, sig}                           |
   |                                              |
-  |                          Verify sig against  |
-  |                          registered key      |
-  |                          (not request key)   |
-  |                          Verify cert_hash    |
-  |                          Reject replayed     |
-  |                          nonce               |
-  |                          Preserve roles      |
-  |                          from current cert   |
+  |                    Certificate issued by     |
+  |                    this CA, not expired by   |
+  |                    more than 7 days          |
+  |                    sig valid for the         |
+  |                    certificate's own key     |
+  |                    ts within 5 min, nonce    |
+  |                    not seen before           |
+  |                    node still in the peer    |
+  |                    list with the same        |
+  |                    WireGuard key             |
   |                                              |
   |<- {new_cert, expires_at} -----------------   |
-  |                                              |
+  |   same key, roles, mesh IP                   |
 ```
+
+The server keeps no per-node renewal state: the request carries the certificate being renewed. The membership check is what makes removal stick — a node dropped from the admin's peer list, or re-enrolled under a new key, cannot renew its old certificate. A certificate up to 7 days past expiry is still accepted for renewal and as proof of identity in gossip, so a node that was offline across a renewal is not locked out; past that it must re-enroll with a token created for its name. There is no revocation list: a removed node's last certificate remains usable as gossip identity until it ages out of that window.
 
 ## Key derivation
 
@@ -297,7 +306,7 @@ WipeBytes(h[:])                      -- SHA-512 intermediate zeroed immediately
 
 The Ed25519 and X25519 keys are mathematically linked via the birational equivalence between the twisted Edwards curve (Ed25519) and the Montgomery curve (Curve25519). The conversion uses `edwards25519.ScalarBaseMult` followed by `BytesMontgomery()` for the Edwards-to-Montgomery point mapping.
 
-This shared keypair is **intentional and load-bearing**: a node's CA-signed Ed25519 certificate authenticates its WireGuard identity precisely because the WireGuard public key is the birational image of the certificate's Ed25519 public key. The check lives in `pki/verify.go`, but **the daemon does not call it yet**: at runtime a peer is admitted from gossip (authenticated by the shared mesh secret), not by presenting its certificate. Certificates are verified once, by the joining node at enrollment. Deriving the WireGuard key independently would sever that binding and break peer authentication. Using one Ed25519/X25519 pair for both signatures and Diffie-Hellman is a well-analyzed, accepted construction.
+This shared keypair is **intentional and load-bearing**: a node's CA-signed Ed25519 certificate authenticates its WireGuard identity precisely because the WireGuard public key is the birational image of the certificate's Ed25519 public key. The certificate carries the WireGuard key, mesh IP and roles as signed extensions, and the daemon checks them: a peer is admitted from gossip only when its record comes with a certificate from the mesh CA that names exactly that node ID, WireGuard key, mesh IP and roles (see Gossip, "Certificate-bound membership"). Deriving the WireGuard key independently would sever that binding and break peer authentication. Using one Ed25519/X25519 pair for both signatures and Diffie-Hellman is a well-analyzed, accepted construction.
 
 ## Gossip
 
@@ -324,6 +333,18 @@ Every 1 second (gossip):
 ```
 
 The Sync digest is currently advisory: each node's digest covers only its own member view (excluding self), so two nodes' digests never match even when in sync, and the recipient always returns the full list. Skipping the list when states agree would require a canonical cluster-state digest.
+
+### Certificate-bound membership
+
+The HMAC below proves only that a message came from someone holding the shared mesh secret, which every enrolled node does. On its own that would let any one node introduce a peer, or announce a different WireGuard key, mesh IP or `admin` role for an existing one. So identity is bound to certificates:
+
+- A member record is accepted as a **new member, or as a change to a member's key, mesh IP or roles, only with a certificate** from the mesh CA whose signed contents match the record exactly.
+- Records without a certificate (pings, acks, piggybacked updates) can only restate an identity already established, so they can report state (alive/suspect/dead) and endpoints but nothing else.
+- Certificates travel in sync messages, not in pings. A node that hears from a peer it has no trusted record for asks that peer for a sync, and both sides exchange certificates.
+- A node's identity changes only by re-enrollment, which issues a newer certificate; an older, still-valid certificate cannot switch it back. Peers follow the change and re-key the tunnel.
+- Peers listed in a node's own config (delivered by the admin over the pinned enrollment channel) are trusted until their certificate arrives.
+
+What the mesh secret alone still allows: reporting another node suspect or dead (which that node refutes), and advertising a wrong underlay endpoint for it (a nuisance; the WireGuard handshake still authenticates the peer). Setting `GHOSTWIRE_GOSSIP_CERTS=0` disables the binding, for a mesh that still has nodes on a build that does not send certificates.
 
 ### Message authentication
 
