@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -38,6 +39,14 @@ type Config struct {
 
 	// MeshSecret is used to authenticate gossip messages
 	MeshSecret []byte
+
+	// MeshConn, when set, is a second socket whose packets travel through
+	// the tunnel (a daemon in userspace mode passes one from its in-process
+	// stack; with a kernel TUN the ordinary socket already reaches mesh
+	// addresses). MeshPrefix is the mesh subnet: addresses inside it are sent
+	// on MeshConn when there is one.
+	MeshConn   net.PacketConn
+	MeshPrefix netip.Prefix
 
 	// VerifyMember, when set, enables certificate-bound membership: a
 	// member's identity (node ID, WireGuard key, mesh IP, roles) is accepted
@@ -123,6 +132,9 @@ type Gossip struct {
 	seenMsgs   map[uint64]int64 // hash -> expiry unix nano
 	seenMsgsMu sync.Mutex
 
+	// port is the gossip UDP port, used to address members by mesh IP.
+	port string
+
 	// seenAt is the address each member's messages last arrived from. A node
 	// behind NAT advertises an address nobody else can reach; replies and
 	// broadcasts to it have to go to where it was actually heard from.
@@ -189,8 +201,16 @@ func (g *Gossip) Start() error {
 		return fmt.Errorf("bind gossip: %w", err)
 	}
 
+	if _, portStr, perr := net.SplitHostPort(g.conn.LocalAddr().String()); perr == nil {
+		g.port = portStr
+	}
+	if g.cfg.MeshConn != nil {
+		g.wg.Add(1)
+		go g.receiveLoop(g.cfg.MeshConn)
+	}
+
 	g.wg.Add(3)
-	go g.receiveLoop()
+	go g.receiveLoop(g.conn)
 	go g.probeLoop()
 	go g.gossipLoop()
 
@@ -201,6 +221,9 @@ func (g *Gossip) Start() error {
 func (g *Gossip) Stop() error {
 	g.stopOnce.Do(func() {
 		close(g.shutdown)
+		if g.cfg.MeshConn != nil {
+			g.cfg.MeshConn.Close()
+		}
 		if g.conn != nil {
 			g.conn.Close()
 		}
@@ -228,9 +251,7 @@ func (g *Gossip) Join(peers []*Member) error {
 
 	// Sync with each peer
 	for _, peer := range peers {
-		if len(peer.Endpoints) > 0 {
-			g.syncWith(peer.Endpoints[0])
-		}
+		g.syncMember(peer)
 	}
 
 	return nil
@@ -262,9 +283,7 @@ func (g *Gossip) BroadcastPayload(msgType MessageType, payload []byte) {
 	// Send directly to all alive members
 	members := g.members.AliveMembers()
 	for _, m := range members {
-		if addr, ok := g.addrOf(m); ok {
-			g.sendTo(msg, addr)
-		}
+		g.sendToMember(msg, m)
 	}
 }
 
@@ -337,7 +356,7 @@ func (g *Gossip) nextSeqNo() uint64 {
 }
 
 // receiveLoop handles incoming gossip messages
-func (g *Gossip) receiveLoop() {
+func (g *Gossip) receiveLoop(conn net.PacketConn) {
 	defer g.wg.Done()
 
 	buf := make([]byte, 65536)
@@ -348,8 +367,8 @@ func (g *Gossip) receiveLoop() {
 		default:
 		}
 
-		g.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-		n, addr, err := g.conn.ReadFrom(buf)
+		conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		n, addr, err := conn.ReadFrom(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
@@ -389,23 +408,55 @@ type seenAddr struct {
 // member's entry is always much fresher than this.
 const seenAddrTTL = 90 * time.Second
 
-// addrOf returns where to send a message for member m: the address it was
-// recently heard from if any, otherwise its advertised endpoint.
-func (g *Gossip) addrOf(m *Member) (net.Addr, bool) {
+// addrsOf returns where to send a message for member m. If it was heard from
+// recently, that address alone. Otherwise both ways it might be reached: its
+// advertised underlay endpoint, and its mesh IP through the tunnel. The
+// underlay path is what lets nodes find each other before any tunnel exists;
+// the mesh path is the only one that works when the underlay address is not
+// reachable by UDP at all — a node behind a CDN or an HTTP-only front, say.
+// Sending to both is harmless: the receiver drops the duplicate.
+func (g *Gossip) addrsOf(m *Member) []net.Addr {
 	g.seenAtMu.RLock()
 	seen, ok := g.seenAt[m.NodeID]
 	g.seenAtMu.RUnlock()
 	if ok && time.Since(seen.at) < seenAddrTTL {
-		return seen.addr, true
+		return []net.Addr{seen.addr}
 	}
-	if len(m.Endpoints) == 0 {
-		return nil, false
+	var addrs []net.Addr
+	if len(m.Endpoints) > 0 {
+		if addr, err := net.ResolveUDPAddr("udp", m.Endpoints[0]); err == nil {
+			addrs = append(addrs, addr)
+		}
 	}
-	addr, err := net.ResolveUDPAddr("udp", m.Endpoints[0])
-	if err != nil {
-		return nil, false
+	if m.MeshIP.IsValid() && g.port != "" {
+		if addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(m.MeshIP.String(), g.port)); err == nil {
+			addrs = append(addrs, addr)
+		}
 	}
-	return addr, true
+	return addrs
+}
+
+// sendToMember sends msg to every address addrsOf gives for m and reports
+// whether there was anywhere to send it.
+func (g *Gossip) sendToMember(msg *Message, m *Member) bool {
+	addrs := g.addrsOf(m)
+	for _, addr := range addrs {
+		g.sendTo(msg, addr)
+	}
+	return len(addrs) > 0
+}
+
+// connFor picks the socket for a destination: the mesh socket for mesh
+// addresses when one was provided, the underlay socket otherwise.
+func (g *Gossip) connFor(addr net.Addr) net.PacketConn {
+	if g.cfg.MeshConn != nil && g.cfg.MeshPrefix.IsValid() {
+		if ua, ok := addr.(*net.UDPAddr); ok {
+			if ip, ok := netip.AddrFromSlice(ua.IP); ok && g.cfg.MeshPrefix.Contains(ip.Unmap()) {
+				return g.cfg.MeshConn
+			}
+		}
+	}
+	return g.conn
 }
 
 func (g *Gossip) handleMessage(msg *Message, from net.Addr) {
@@ -483,7 +534,7 @@ func (g *Gossip) handlePing(msg *Message, from net.Addr) {
 func (g *Gossip) handlePingReq(msg *Message, from net.Addr) {
 	// Probe the target on behalf of the requester
 	target := g.members.Get(msg.Target)
-	if target == nil || len(target.Endpoints) == 0 {
+	if target == nil {
 		// Send NACK
 		nack := &Message{
 			Type:      MsgNack,
@@ -673,9 +724,6 @@ func (g *Gossip) probeRandom() {
 }
 
 func (g *Gossip) probe(ctx context.Context, target *Member) bool {
-	if len(target.Endpoints) == 0 {
-		return false
-	}
 
 	seqNo := g.nextSeqNo()
 	ackCh := make(chan *Message, 1)
@@ -706,13 +754,12 @@ func (g *Gossip) probe(ctx context.Context, target *Member) bool {
 		ping.Members = append(ping.Members, broadcast.Members...)
 	}
 
-	addr, ok := g.addrOf(target)
-	if !ok {
+	if len(g.addrsOf(target)) == 0 {
 		return false
 	}
 
 	start := time.Now()
-	g.sendTo(ping, addr)
+	g.sendToMember(ping, target)
 
 	select {
 	case <-ctx.Done():
@@ -762,9 +809,7 @@ func (g *Gossip) indirectProbe(target *Member) {
 	}
 
 	for _, helper := range helpers {
-		if addr, ok := g.addrOf(helper); ok {
-			g.sendTo(pingReq, addr)
-		}
+		g.sendToMember(pingReq, helper)
 	}
 
 	// Wait for a helper to confirm it reached the target. Nacks arrive on the
@@ -865,7 +910,7 @@ func (g *Gossip) gossipLoop() {
 
 func (g *Gossip) gossipRound() {
 	target := g.members.RandomMember()
-	if target == nil || len(target.Endpoints) == 0 {
+	if target == nil {
 		return
 	}
 
@@ -879,9 +924,20 @@ func (g *Gossip) gossipRound() {
 		Timestamp: time.Now().UnixNano(),
 	}
 
-	if addr, ok := g.addrOf(target); ok {
-		g.sendTo(sync, addr)
-	}
+	g.sendToMember(sync, target)
+}
+
+// syncMember sends a certificate-bearing sync to a member by every address it
+// might be reached at.
+func (g *Gossip) syncMember(m *Member) {
+	g.sendToMember(&Message{
+		Type:      MsgSync,
+		SeqNo:     g.nextSeqNo(),
+		From:      g.self.NodeID,
+		Members:   []*Member{g.members.Self()},
+		Timestamp: time.Now().UnixNano(),
+		withCerts: true,
+	}, m)
 }
 
 func (g *Gossip) syncWith(endpoint string) {
@@ -940,7 +996,7 @@ func (g *Gossip) sendTo(msg *Message, addr net.Addr) error {
 		return err
 	}
 
-	_, err = g.conn.WriteTo(data, addr)
+	_, err = g.connFor(addr).WriteTo(data, addr)
 	return err
 }
 

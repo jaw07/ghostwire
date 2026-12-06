@@ -591,8 +591,12 @@ func (b *HTTPSBind) dialRaw(ctx context.Context, addr string) (net.Conn, error) 
 	}
 
 	tlsConfig := &tls.Config{
-		ServerName:         b.transport.ServerName(),
-		NextProtos:         []string{"h2", "http/1.1"},
+		ServerName: b.transport.ServerName(),
+		// HTTP/1.1 only. The knock is an HTTP/1.1 WebSocket upgrade; offering
+		// h2 lets a CDN edge (or any HTTP/2-capable server) select it, after
+		// which the upgrade request is not valid on the connection. Browsers
+		// likewise open WebSocket connections with an http/1.1-only ALPN.
+		NextProtos:         []string{"http/1.1"},
 		MinVersion:         tls.VersionTLS13,
 		InsecureSkipVerify: true,
 	}

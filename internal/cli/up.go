@@ -367,7 +367,12 @@ func startDaemon(configDir string, foreground bool) error {
 		added := 0
 		for _, peerCfg := range meshConfig.Peers {
 			if len(peerCfg.Endpoints) == 0 {
-				continue // Will be added via gossip discovery
+				// No known address yet: admit it anyway, so it can reach us.
+				// Its endpoint is learned when it connects, or from gossip.
+				if err := addPeerFromConfig(dev, &peerCfg); err != nil {
+					fmt.Printf("  Warning: failed to add peer %s: %v\n", peerCfg.NodeID, err)
+				}
+				continue
 			}
 			if err := addPeerFromConfig(dev, &peerCfg); err != nil {
 				fmt.Printf("  Warning: failed to add peer %s: %v\n", peerCfg.NodeID, err)
@@ -425,7 +430,22 @@ func startDaemon(configDir string, foreground bool) error {
 		fmt.Println("  Gossip membership: certificate-bound")
 	}
 
+	// Gossip also travels through the tunnel, addressed by mesh IP. With a
+	// kernel TUN the gossip socket reaches mesh addresses by itself; in
+	// userspace mode it needs a socket on the in-process stack.
+	var gossipMeshConn net.PacketConn
+	gossipMeshPrefix, _ := netip.ParsePrefix(meshConfig.MeshSubnet)
+	if meshNet != nil {
+		if pc, lerr := meshNet.ListenPacket(7947); lerr == nil {
+			gossipMeshConn = pc
+		} else {
+			fmt.Printf("  Warning: gossip is not available through the tunnel: %v\n", lerr)
+		}
+	}
+
 	gossipCfg := &gossip.Config{
+		MeshConn:         gossipMeshConn,
+		MeshPrefix:       gossipMeshPrefix,
 		VerifyMember:     verifyMember,
 		BindAddr:         ":" + gossipPort,
 		GossipInterval:   1 * time.Second,
@@ -679,7 +699,19 @@ func startDaemon(configDir string, foreground bool) error {
 				if keyBytes, err := base64.StdEncoding.DecodeString(m.PublicKey); err == nil && len(keyBytes) == 32 {
 					dev.RegisterKnockPeer(keyBytes)
 					// Also add as a WireGuard peer if not already known
-					if _, exists := dev.GetPeer(m.NodeID); !exists {
+					if existing, exists := dev.GetPeer(m.NodeID); exists {
+						// Known from config or enrollment but possibly without
+						// an address: gossip now tells us where it is.
+						if existing.Endpoint == nil && len(m.Endpoints) > 0 {
+							if h, _, splitErr := net.SplitHostPort(m.Endpoints[0]); splitErr == nil {
+								cand := net.JoinHostPort(h, transportPort)
+								routeMonitor.AddCandidate(m.NodeID, cand)
+								if !routeMonitor.DirectAlive(m.NodeID) {
+									dev.SetPeerEndpoint(m.NodeID, cand)
+								}
+							}
+						}
+					} else {
 						var pubKey [32]byte
 						copy(pubKey[:], keyBytes)
 						ep := ""
@@ -956,6 +988,32 @@ func startDaemon(configDir string, foreground bool) error {
 			CA:          ca,
 			MeshSecret:  meshSecret,
 			SaveConfig:  saveFunc,
+			// Admit a node to the tunnel the moment it enrolls. Waiting for
+			// gossip would deadlock when the node can only reach this admin
+			// through the HTTPS transport (behind a CDN): no tunnel without
+			// being a known peer, and no gossip without a tunnel.
+			OnEnroll: func(p config.PeerConfig) {
+				keyBytes, kerr := base64.StdEncoding.DecodeString(p.PublicKey)
+				if kerr != nil || len(keyBytes) != 32 {
+					return
+				}
+				if existing, ok := dev.GetPeer(p.NodeID); ok {
+					var k [32]byte
+					copy(k[:], keyBytes)
+					if existing.PublicKey == k {
+						return
+					}
+					dev.RemovePeer(p.NodeID) // re-enrolled under a new key
+				}
+				if err := addPeerFromConfig(dev, &p); err != nil {
+					fmt.Printf("  Warning: could not admit enrolled node %s: %v\n", p.NodeID, err)
+					return
+				}
+				if ip, perr := netip.ParseAddr(p.MeshIP); perr == nil {
+					enforcer.RegisterPeer(&policy.PeerInfo{NodeID: p.NodeID, Roles: p.Roles, MeshIP: ip})
+				}
+				fmt.Printf("  Enrolled node admitted: %s (%s)\n", p.NodeID, p.MeshIP)
+			},
 		}
 
 		enrollServer, err = api.NewEnrollmentServer(serverCfg)
