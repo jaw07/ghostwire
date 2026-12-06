@@ -176,6 +176,13 @@ func (s *EnrollmentServer) Start() error {
 	return s.server.Serve(tlsListener)
 }
 
+// ServeOn serves the enrollment API on an additional listener, with the same
+// TLS configuration. A daemon in userspace mode uses it to make the API
+// reachable on its mesh address, which the host listener is not part of.
+func (s *EnrollmentServer) ServeOn(ln net.Listener) error {
+	return s.server.Serve(tls.NewListener(ln, s.server.TLSConfig))
+}
+
 // Stop gracefully stops the enrollment server
 func (s *EnrollmentServer) Stop() error {
 	if s.server != nil {

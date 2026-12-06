@@ -14,6 +14,7 @@ import (
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
+	"golang.zx2c4.com/wireguard/tun/netstack"
 
 	"github.com/ghostwire/ghostwire/internal/config"
 )
@@ -22,8 +23,9 @@ import (
 type Device struct {
 	wgDevice   *device.Device
 	tunDevice  tun.Device
-	filterTUN  *filteredTUN // wraps tunDevice; applies the policy packet filter
-	wgBind     conn.Bind    // retained for listener management
+	filterTUN  *filteredTUN  // wraps tunDevice; applies the policy packet filter
+	wgBind     conn.Bind     // retained for listener management
+	userNet    *netstack.Net // in-process network stack (userspace mode only)
 	privateKey [32]byte
 	publicKey  [32]byte
 	meshIP     netip.Addr
@@ -68,6 +70,10 @@ type Config struct {
 
 	// Relay makes this node forward packets between peers (see relay.go).
 	Relay bool
+
+	// Userspace uses an in-process network stack instead of a kernel TUN
+	// (see userspace.go).
+	Userspace bool
 }
 
 // SetPacketFilter attaches a PacketFilter (e.g. the policy enforcer) to the
@@ -113,10 +119,21 @@ func New(cfg *Config) (*Device, error) {
 		ifName = "utun"
 	}
 
-	// Create TUN device
-	tunDev, err := tun.CreateTUN(ifName, cfg.MTU)
-	if err != nil {
-		return nil, fmt.Errorf("create TUN device: %w", err)
+	// Create TUN device: a kernel interface, or in userspace mode a TCP/IP
+	// stack inside this process that needs no privileges.
+	var tunDev tun.Device
+	var userNet *netstack.Net
+	var err error
+	if cfg.Userspace {
+		tunDev, userNet, err = netstack.CreateNetTUN([]netip.Addr{cfg.MeshIP}, nil, cfg.MTU)
+		if err != nil {
+			return nil, fmt.Errorf("create userspace network stack: %w", err)
+		}
+	} else {
+		tunDev, err = tun.CreateTUN(ifName, cfg.MTU)
+		if err != nil {
+			return nil, fmt.Errorf("create TUN device: %w (in a container without NET_ADMIN, use --userspace)", err)
+		}
 	}
 
 	// Get actual interface name (may differ on some platforms)
@@ -189,6 +206,7 @@ func New(cfg *Config) (*Device, error) {
 		tunDevice:  tunDev,
 		filterTUN:  filterTUN,
 		wgBind:     wgBind,
+		userNet:    userNet,
 		privateKey: cfg.PrivateKey,
 		publicKey:  publicKey,
 		meshIP:     cfg.MeshIP,
@@ -201,7 +219,7 @@ func New(cfg *Config) (*Device, error) {
 }
 
 // NewFromConfig creates a Device from a MeshConfig
-func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret []byte) (*Device, error) {
+func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret []byte, opts ...Options) (*Device, error) {
 	// Parse mesh IP
 	meshIP, err := netip.ParseAddr(meshCfg.AssignedIP)
 	if err != nil {
@@ -226,6 +244,9 @@ func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret [
 		if role == "relay" || role == "admin" {
 			cfg.Relay = true
 		}
+	}
+	for _, o := range opts {
+		cfg.Userspace = cfg.Userspace || o.Userspace
 	}
 
 	// Derive local public key for transport authentication (knock)
@@ -279,9 +300,12 @@ func (d *Device) Up() error {
 	// Bring up the device
 	d.wgDevice.Up()
 
-	// Configure IP address and routes (platform-specific)
-	if err := d.configureInterface(); err != nil {
-		return fmt.Errorf("configure interface: %w", err)
+	// Configure IP address and routes (platform-specific). The userspace
+	// stack was given its address at creation and has no host interface.
+	if d.userNet == nil {
+		if err := d.configureInterface(); err != nil {
+			return fmt.Errorf("configure interface: %w", err)
+		}
 	}
 
 	d.logger.Verbosef("Device is up with IP %s", d.meshIP)

@@ -133,8 +133,20 @@ type Forwarder struct {
 	// OnChange is called whenever links are created or removed.
 	OnChange func(links []LinkInfo)
 
+	// Dial opens the connection to a link's target. It defaults to
+	// net.DialTimeout; a daemon whose tunnel is an in-process network stack
+	// sets it so targets (mesh addresses) are dialed through that stack.
+	Dial func(network, address string, timeout time.Duration) (net.Conn, error)
+
 	mu    sync.Mutex
 	links map[string]*link
+}
+
+func (f *Forwarder) dial(network, address string) (net.Conn, error) {
+	if f.Dial != nil {
+		return f.Dial(network, address, dialTimeout)
+	}
+	return net.DialTimeout(network, address, dialTimeout)
 }
 
 // NewForwarder creates a new Forwarder.
@@ -284,7 +296,7 @@ func (f *Forwarder) tcpHandleConn(l *link, clientConn net.Conn) {
 	}
 	defer l.untrack(clientConn)
 
-	targetConn, err := net.DialTimeout("tcp", l.cfg.TargetAddr, dialTimeout)
+	targetConn, err := f.dial("tcp", l.cfg.TargetAddr)
 	if err != nil {
 		return
 	}
@@ -332,7 +344,7 @@ func (f *Forwarder) startUDP(l *link) error {
 	}
 	// Reach the target before reporting success, so a bad target address is
 	// an error from CreateLink rather than a link that silently forwards nothing.
-	targetConn, err := net.DialTimeout("udp", l.cfg.TargetAddr, dialTimeout)
+	targetConn, err := f.dial("udp", l.cfg.TargetAddr)
 	if err != nil {
 		conn.Close()
 		return fmt.Errorf("forwarder: udp target: %w", err)
