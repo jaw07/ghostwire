@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,27 +39,61 @@ type wsConn struct {
 	isClient bool    // client frames are masked per RFC 6455
 }
 
-func newWSConn(c net.Conn) (*wsConn, error) {
-	var mask [2]byte
-	if _, err := rand.Read(mask[:]); err != nil {
-		return nil, fmt.Errorf("generate length mask: %w", err)
-	}
-	w := &wsConn{Conn: c, lenMask: mask, isClient: true}
-	// Send the mask as the first 2 bytes so the peer can decode lengths.
-	// A failed write leaves the session desynced, so surface the error.
-	if _, err := c.Write(mask[:]); err != nil {
-		return nil, fmt.Errorf("send length mask: %w", err)
-	}
-	return w, nil
+// newWSConn wraps the client side of an upgraded connection. The length mask
+// comes from the knock both ends derived, so nothing but WebSocket frames is
+// ever written after the upgrade: an HTTP intermediary that inspects the
+// stream sees a well-formed WebSocket session.
+func newWSConn(c net.Conn, lenMask [2]byte) *wsConn {
+	return &wsConn{Conn: c, lenMask: lenMask, isClient: true}
 }
 
-func newWSConnServer(c net.Conn) (*wsConn, error) {
-	// Read the client's length mask
-	var mask [2]byte
-	if _, err := io.ReadFull(c, mask[:]); err != nil {
-		return nil, fmt.Errorf("read length mask: %w", err)
+// newWSConnServer wraps the server side of an upgraded connection.
+func newWSConnServer(c net.Conn, lenMask [2]byte) *wsConn {
+	return &wsConn{Conn: c, lenMask: lenMask, isClient: false}
+}
+
+// prefixedConn replays bytes that were read past the end of the HTTP headers
+// before continuing with the underlying connection.
+type prefixedConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (p *prefixedConn) Read(b []byte) (int, error) {
+	if len(p.prefix) > 0 {
+		n := copy(b, p.prefix)
+		p.prefix = p.prefix[n:]
+		return n, nil
 	}
-	return &wsConn{Conn: c, lenMask: mask, isClient: false}, nil
+	return p.Conn.Read(b)
+}
+
+// readHTTPHead reads from c up to and including the blank line that ends an
+// HTTP header block, one byte at a time so nothing past it is consumed.
+func readHTTPHead(c net.Conn, limit int) ([]byte, error) {
+	head := make([]byte, 0, 512)
+	var one [1]byte
+	for len(head) < limit {
+		if _, err := io.ReadFull(c, one[:]); err != nil {
+			return nil, err
+		}
+		head = append(head, one[0])
+		if bytes.HasSuffix(head, []byte("\r\n\r\n")) {
+			return head, nil
+		}
+	}
+	return nil, fmt.Errorf("http header block exceeds %d bytes", limit)
+}
+
+// headerValue returns the value of an HTTP header in a raw header block.
+func headerValue(head []byte, name string) string {
+	for _, line := range bytes.Split(head, []byte("\r\n")) {
+		k, v, ok := bytes.Cut(line, []byte(":"))
+		if ok && strings.EqualFold(string(bytes.TrimSpace(k)), name) {
+			return string(bytes.TrimSpace(v))
+		}
+	}
+	return ""
 }
 
 // wsFramePool recycles send-side frame buffers. A tunnel carrying video
@@ -276,6 +311,7 @@ func decodeWSFrame(r io.Reader, lenMask [2]byte) ([]byte, error) {
 // HTTPSBind implements conn.Bind for tunneling WireGuard over HTTPS
 type HTTPSBind struct {
 	transport   *https.Transport
+	hostHeader  string                    // HTTP Host for the upgrade; differs from the SNI when fronting
 	remoteConns map[string]*httpsEndpoint // endpoint string -> connection
 	connsMu     sync.RWMutex
 	recvChan    chan recvPacket
@@ -340,6 +376,11 @@ type BindConfig struct {
 	// ServerName for TLS SNI
 	ServerName string
 
+	// HostHeader is the HTTP Host sent in the WebSocket upgrade. Empty means
+	// ServerName. A different value is domain fronting: the SNI names the
+	// front domain, the Host header the service the CDN routes to.
+	HostHeader string
+
 	// MeshSecret for knock authentication
 	MeshSecret []byte
 
@@ -378,6 +419,10 @@ func NewHTTPSBind(cfg *BindConfig) (*HTTPSBind, error) {
 		recvChan:    make(chan recvPacket, 256),
 		done:        make(chan struct{}),
 		obfuscate:   cfg.Obfuscate,
+		hostHeader:  cfg.HostHeader,
+	}
+	if b.hostHeader == "" {
+		b.hostHeader = cfg.ServerName
 	}
 
 	return b, nil
@@ -549,22 +594,26 @@ func (b *HTTPSBind) dialRaw(ctx context.Context, addr string) (net.Conn, error) 
 		return nil, fmt.Errorf("TLS handshake: %w", err)
 	}
 
-	// Perform knock
+	// Perform the knock: a WebSocket opening handshake whose path and headers
+	// carry the authentication tag.
 	knock := b.transport.GenerateKnock()
-	knockReq := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: %s\r\n", knock.Path, b.transport.ServerName())
+	var req strings.Builder
+	fmt.Fprintf(&req, "%s %s HTTP/1.1\r\nHost: %s\r\n", knock.Method, knock.Path, b.hostHeader)
 	for key, value := range knock.Headers {
-		knockReq += fmt.Sprintf("%s: %s\r\n", key, value)
+		fmt.Fprintf(&req, "%s: %s\r\n", key, value)
 	}
-	knockReq += fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(knock.Body), knock.Body)
+	req.WriteString("\r\n")
 
-	if _, err := tlsConn.Write([]byte(knockReq)); err != nil {
+	if deadline, ok := ctx.Deadline(); ok {
+		tlsConn.SetDeadline(deadline)
+	}
+	if _, err := tlsConn.Write([]byte(req.String())); err != nil {
 		tlsConn.Close()
 		return nil, fmt.Errorf("send knock: %w", err)
 	}
 
-	// Read knock response
-	buf := make([]byte, 1024)
-	n, err := tlsConn.Read(buf)
+	// Read exactly the response headers; tunnel frames may follow immediately.
+	head, err := readHTTPHead(tlsConn, 8192)
 	if err != nil {
 		tlsConn.Close()
 		return nil, fmt.Errorf("read knock response: %w", err)
@@ -572,19 +621,23 @@ func (b *HTTPSBind) dialRaw(ctx context.Context, addr string) (net.Conn, error) 
 	// Only 101 Switching Protocols means the knock was accepted. A listener
 	// answers a rejected knock with a 200 cover page, so treating 200 as
 	// success would hand WireGuard a connection the peer is about to close.
-	if n < 12 || string(buf[9:12]) != "101" {
+	if len(head) < 12 || string(head[9:12]) != "101" {
 		tlsConn.Close()
-		return nil, fmt.Errorf("knock failed: %s", string(buf[:n]))
+		return nil, fmt.Errorf("knock rejected: %q", firstLine(head))
 	}
+	if got := headerValue(head, "Sec-WebSocket-Accept"); got != https.WebSocketAccept(knock.WebSocketKey) {
+		tlsConn.Close()
+		return nil, fmt.Errorf("knock response has a wrong Sec-WebSocket-Accept")
+	}
+	tlsConn.SetDeadline(time.Time{})
 
-	// Wrap in WebSocket framing for DPI resistance.
-	// Post-knock traffic now looks like WebSocket binary frames.
-	ws, err := newWSConn(tlsConn)
-	if err != nil {
-		tlsConn.Close()
-		return nil, fmt.Errorf("websocket wrap: %w", err)
-	}
-	return b.maybeObfuscate(ws), nil
+	// Post-knock traffic is WebSocket binary frames.
+	return b.maybeObfuscate(newWSConn(tlsConn, knock.LenMask)), nil
+}
+
+func firstLine(head []byte) string {
+	line, _, _ := bytes.Cut(head, []byte("\r\n"))
+	return string(line)
 }
 
 // ParseEndpoint implements conn.Bind
@@ -857,8 +910,8 @@ func (b *HTTPSBind) handleIncoming(c net.Conn) {
 	c.SetReadDeadline(time.Time{})
 
 	// Validate knock using the transport's knock validator
-	peerKey := b.transport.ValidateKnock(buf)
-	if peerKey == nil {
+	session := b.transport.ValidateKnockSession(buf)
+	if session == nil {
 		// Not a valid knock — serve cover response and close
 		// Content-Length is computed: a mismatched length is a malformed
 		// response that an active prober can fingerprint.
@@ -869,19 +922,23 @@ func (b *HTTPSBind) handleIncoming(c net.Conn) {
 		return
 	}
 
-	// Valid knock — send WebSocket upgrade response (looks like a real WS handshake)
+	// Valid knock — complete the WebSocket upgrade with the Accept value that
+	// matches the client's key, as any WebSocket server would.
 	wsResponse := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
-		"Sec-WebSocket-Accept: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-	c.Write([]byte(wsResponse))
-
-	// Wrap in WebSocket framing — read the client's length mask first
-	wsConn, err := newWSConnServer(c)
-	if err != nil {
+		"Sec-WebSocket-Accept: " + https.WebSocketAccept(session.WebSocketKey) + "\r\n\r\n"
+	if _, err := c.Write([]byte(wsResponse)); err != nil {
 		c.Close()
 		return
 	}
+
+	// Anything read past the request headers already belongs to the tunnel.
+	var stream net.Conn = c
+	if i := bytes.Index(buf, []byte("\r\n\r\n")); i >= 0 && i+4 < len(buf) {
+		stream = &prefixedConn{Conn: c, prefix: append([]byte(nil), buf[i+4:]...)}
+	}
+	wsConn := newWSConnServer(stream, session.LenMask)
 
 	remoteAddr := c.RemoteAddr().String()
 

@@ -2,7 +2,10 @@ package https
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -27,9 +30,45 @@ const (
 	// KnockHeaderTimestamp is the timestamp header
 	KnockHeaderTimestamp = "X-Timestamp"
 
+	// KnockHeaderNonce carries the per-attempt nonce. It is the standard
+	// WebSocket opening-handshake key header: 16 random bytes, base64.
+	KnockHeaderNonce = "Sec-WebSocket-Key"
+
+	// KnockNonceLength is the decoded length of the nonce.
+	KnockNonceLength = 16
+
 	// KnockMaterialLength is the total length of derived knock material
 	KnockMaterialLength = 64
+
+	// knockSalt versions the derivation. v2 mixes a per-attempt nonce into
+	// the HKDF info, so two knocks in one time window differ; v1 knocks were
+	// identical within a window, which made the replay cache reject a
+	// legitimate reconnect for up to a full window.
+	knockSalt = "ghostwire-knock-v2"
+
+	// wsHandshakeGUID is the fixed GUID from RFC 6455 section 1.3.
+	wsHandshakeGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 )
+
+// WebSocketAccept computes the Sec-WebSocket-Accept value for a
+// Sec-WebSocket-Key, per RFC 6455 section 4.2.2.
+func WebSocketAccept(key string) string {
+	h := sha1.Sum([]byte(key + wsHandshakeGUID))
+	return base64.StdEncoding.EncodeToString(h[:])
+}
+
+// KnockSession is what both ends derive from an accepted knock.
+type KnockSession struct {
+	// PeerKey is the client's public key (server side only).
+	PeerKey []byte
+	// LenMask masks the real-length field of tunnel frames. It is derived
+	// from the knock material rather than sent on the wire, so every byte
+	// after the upgrade is a well-formed WebSocket frame.
+	LenMask [2]byte
+	// WebSocketKey is the client's Sec-WebSocket-Key, needed to answer the
+	// upgrade with the matching Sec-WebSocket-Accept.
+	WebSocketKey string
+}
 
 // KnockGenerator creates knock sequences for authentication
 type KnockGenerator struct {
@@ -47,10 +86,17 @@ func NewKnockGenerator(meshSecret []byte, window time.Duration) *KnockGenerator 
 
 // KnockSequence represents a complete knock authentication request
 type KnockSequence struct {
+	Method    string
 	Path      string
 	Headers   map[string]string
 	Body      []byte
 	Timestamp int64
+
+	// LenMask is the frame length mask this knock establishes (see
+	// KnockSession.LenMask).
+	LenMask [2]byte
+	// WebSocketKey is the Sec-WebSocket-Key sent, for checking the reply.
+	WebSocketKey string
 }
 
 // Generate creates a knock sequence for the given public key
@@ -62,56 +108,57 @@ func (kg *KnockGenerator) Generate(clientPubKey []byte) *KnockSequence {
 	}
 	window := timestamp / windowSecs
 
+	// A fresh nonce per attempt: it doubles as the WebSocket handshake key.
+	nonce := make([]byte, KnockNonceLength)
+	if _, err := rand.Read(nonce); err != nil {
+		// crypto/rand does not fail on supported platforms; a zero nonce
+		// would only cost the per-attempt uniqueness, not authentication.
+		nonce = make([]byte, KnockNonceLength)
+	}
+	wsKey := base64.StdEncoding.EncodeToString(nonce)
+
 	// Derive knock material using HKDF
-	knockMaterial := kg.deriveKnockMaterial(clientPubKey, window)
+	knockMaterial := deriveKnockMaterial(kg.meshSecret, clientPubKey, window, nonce)
 
 	// Split material into components
 	pathKnock := knockMaterial[:16]
 	requestID := knockMaterial[16:32]
 	clientToken := knockMaterial[32:48]
-	// Reserved: knockMaterial[48:64]
 
+	// The request is a genuine RFC 6455 opening handshake, so it survives
+	// HTTP intermediaries (CDNs, reverse proxies) that only pass WebSocket
+	// upgrades through.
 	return &KnockSequence{
-		Path: fmt.Sprintf("%s%s", KnockPathPrefix, hex.EncodeToString(pathKnock)),
+		Method: "GET",
+		Path:   fmt.Sprintf("%s%s", KnockPathPrefix, hex.EncodeToString(pathKnock)),
 		Headers: map[string]string{
-			KnockHeaderRequestID:   hex.EncodeToString(requestID),
-			KnockHeaderClientToken: hex.EncodeToString(clientToken),
-			KnockHeaderTimestamp:   fmt.Sprintf("%d", timestamp*1000), // Milliseconds
-			"Content-Type":         "application/json",
-			"Accept":               "application/json",
+			"Upgrade":               "websocket",
+			"Connection":            "Upgrade",
+			"Sec-WebSocket-Version": "13",
+			KnockHeaderNonce:        wsKey,
+			KnockHeaderRequestID:    hex.EncodeToString(requestID),
+			KnockHeaderClientToken:  hex.EncodeToString(clientToken),
 		},
-		Body:      kg.generateDecoyBody(knockMaterial[48:64]),
-		Timestamp: timestamp,
+		Timestamp:    timestamp,
+		LenMask:      [2]byte{knockMaterial[48], knockMaterial[49]},
+		WebSocketKey: wsKey,
 	}
 }
 
-// deriveKnockMaterial derives the knock material using HKDF
-func (kg *KnockGenerator) deriveKnockMaterial(clientPubKey []byte, window int64) []byte {
-	// Create info with public key and timestamp window
-	info := make([]byte, len(clientPubKey)+8)
-	copy(info, clientPubKey)
-	binary.BigEndian.PutUint64(info[len(clientPubKey):], uint64(window))
+// deriveKnockMaterial derives the knock material using HKDF. The info binds
+// the client's public key, the time window and the per-attempt nonce.
+func deriveKnockMaterial(meshSecret, clientPubKey []byte, window int64, nonce []byte) []byte {
+	info := make([]byte, 0, len(clientPubKey)+8+len(nonce))
+	info = append(info, clientPubKey...)
+	info = binary.BigEndian.AppendUint64(info, uint64(window))
+	info = append(info, nonce...)
 
-	// Derive using HKDF
-	reader := hkdf.New(sha256.New, kg.meshSecret, []byte("ghostwire-knock-v1"), info)
+	reader := hkdf.New(sha256.New, meshSecret, []byte(knockSalt), info)
 
 	material := make([]byte, KnockMaterialLength)
 	io.ReadFull(reader, material)
 
 	return material
-}
-
-// generateDecoyBody creates a plausible JSON body for the knock request
-func (kg *KnockGenerator) generateDecoyBody(seed []byte) []byte {
-	// Generate deterministic but varying "telemetry" data
-	h := sha256.Sum256(seed)
-	sessionID := hex.EncodeToString(h[:8])
-	eventCount := int(h[8])%100 + 1
-
-	return []byte(fmt.Sprintf(
-		`{"session_id":"%s","event_count":%d,"client_time":%d}`,
-		sessionID, eventCount, time.Now().UnixMilli(),
-	))
 }
 
 // KnockValidator validates knock sequences
@@ -153,9 +200,24 @@ func (kv *KnockValidator) RemoveKnownClient(pubKey []byte) {
 // Validate checks if a request contains a valid knock sequence
 // Returns the client public key if valid, nil otherwise
 func (kv *KnockValidator) Validate(req *http.Request) []byte {
+	if session := kv.ValidateSession(req); session != nil {
+		return session.PeerKey
+	}
+	return nil
+}
+
+// ValidateSession checks a knock and, if it is valid, returns the session
+// parameters it establishes. It returns nil for an invalid or replayed knock.
+func (kv *KnockValidator) ValidateSession(req *http.Request) *KnockSession {
 	// Defensive: never dereference a nil URL (a malformed request can produce
 	// one); the request parser should already reject these.
 	if req == nil || req.URL == nil {
+		return nil
+	}
+
+	wsKey := req.Header.Get(KnockHeaderNonce)
+	nonce, err := base64.StdEncoding.DecodeString(wsKey)
+	if err != nil || len(nonce) != KnockNonceLength {
 		return nil
 	}
 	// Extract knock components from request
@@ -216,7 +278,7 @@ func (kv *KnockValidator) Validate(req *http.Request) []byte {
 
 		// Try each known client
 		for _, clientPubKey := range clients {
-			expectedKnock := kv.computeExpectedKnock(clientPubKey, window)
+			expectedKnock := deriveKnockMaterial(kv.meshSecret, clientPubKey, window, nonce)
 
 			// Constant-time comparison to prevent timing attacks
 			if hmac.Equal(presentedKnock, expectedKnock[:48]) {
@@ -230,26 +292,16 @@ func (kv *KnockValidator) Validate(req *http.Request) []byte {
 				}
 				kv.seenKnocks[knockKey] = now + windowSecs*3
 				kv.seenMu.Unlock()
-				return clientPubKey
+				return &KnockSession{
+					PeerKey:      clientPubKey,
+					LenMask:      [2]byte{expectedKnock[48], expectedKnock[49]},
+					WebSocketKey: wsKey,
+				}
 			}
 		}
 	}
 
 	return nil
-}
-
-// computeExpectedKnock computes the expected knock for a client and window
-func (kv *KnockValidator) computeExpectedKnock(clientPubKey []byte, window int64) []byte {
-	info := make([]byte, len(clientPubKey)+8)
-	copy(info, clientPubKey)
-	binary.BigEndian.PutUint64(info[len(clientPubKey):], uint64(window))
-
-	reader := hkdf.New(sha256.New, kv.meshSecret, []byte("ghostwire-knock-v1"), info)
-
-	material := make([]byte, KnockMaterialLength)
-	io.ReadFull(reader, material)
-
-	return material
 }
 
 // extractPathKnock extracts the knock from the URL path

@@ -88,11 +88,20 @@ func (t *Transport) GenerateKnock() *KnockSequence {
 // ValidateKnock validates a raw HTTP request as a knock sequence.
 // Returns the peer's public key if valid, nil otherwise.
 func (t *Transport) ValidateKnock(data []byte) []byte {
+	if session := t.ValidateKnockSession(data); session != nil {
+		return session.PeerKey
+	}
+	return nil
+}
+
+// ValidateKnockSession validates a raw HTTP request as a knock and returns the
+// session it establishes (peer key, frame length mask, WebSocket key), or nil.
+func (t *Transport) ValidateKnockSession(data []byte) *KnockSession {
 	req, err := parseHTTPRequest(data)
 	if err != nil {
 		return nil
 	}
-	return t.knockValidator.Validate(req)
+	return t.knockValidator.ValidateSession(req)
 }
 
 // AddPeer adds a peer's public key for knock validation
@@ -151,17 +160,14 @@ func (t *Transport) Dial(ctx context.Context, addr string) (net.Conn, error) {
 // performKnock sends the knock sequence and waits for acknowledgment
 func (t *Transport) performKnock(conn net.Conn, knock *KnockSequence) error {
 	// Build HTTP request
-	req := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: %s\r\n", knock.Path, t.cfg.ServerName)
+	req := fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\n", knock.Method, knock.Path, t.cfg.ServerName)
 	for key, value := range knock.Headers {
 		req += fmt.Sprintf("%s: %s\r\n", key, value)
 	}
-	req += fmt.Sprintf("Content-Length: %d\r\n\r\n", len(knock.Body))
+	req += "\r\n"
 
 	// Send request
 	if _, err := conn.Write([]byte(req)); err != nil {
-		return err
-	}
-	if _, err := conn.Write(knock.Body); err != nil {
 		return err
 	}
 
@@ -172,10 +178,10 @@ func (t *Transport) performKnock(conn net.Conn, knock *KnockSequence) error {
 		return err
 	}
 
-	// Check for success response. Accept both 200 OK (legacy) and 101
-	// Switching Protocols (WebSocket upgrade), matching the server side.
+	// Only 101 Switching Protocols means the knock was accepted; a rejected
+	// knock is answered with a 200 cover page.
 	response := string(buf[:n])
-	if len(response) < 12 || (response[9:12] != "200" && response[9:12] != "101") {
+	if len(response) < 12 || response[9:12] != "101" {
 		return ErrKnockFailed
 	}
 
@@ -316,16 +322,18 @@ func (l *httpsListener) handleConnection(conn net.Conn) {
 	}
 
 	// Check for valid knock
-	peerPubKey := l.transport.knockValidator.Validate(req)
-	if peerPubKey == nil {
+	session := l.transport.knockValidator.ValidateSession(req)
+	if session == nil {
 		// Invalid knock - serve cover site
 		l.serveCoverResponse(conn)
 		conn.Close()
 		return
 	}
+	peerPubKey := session.PeerKey
 
-	// Valid knock - send success response and transition to tunnel mode
-	response := "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 29\r\n\r\n{\"status\":\"ok\",\"tunnel\":true}"
+	// Valid knock - complete the WebSocket upgrade and transition to tunnel mode
+	response := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+		WebSocketAccept(session.WebSocketKey) + "\r\n\r\n"
 	conn.Write([]byte(response))
 
 	// Create tunnel connection

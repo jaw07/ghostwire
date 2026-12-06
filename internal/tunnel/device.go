@@ -225,6 +225,7 @@ func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret [
 		cfg.TransportMode = "https"
 		cfg.HTTPSConfig = &BindConfig{
 			ServerName:     meshCfg.Transport.HTTPS.ServerName,
+			HostHeader:     meshCfg.Transport.HTTPS.HostHeader,
 			MeshSecret:     meshSecret,
 			ListenAddr:     meshCfg.Transport.HTTPS.ListenAddr,
 			LocalPublicKey: localPubKey[:],
@@ -237,6 +238,7 @@ func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret [
 		cfg.ListenPort = meshCfg.Transport.DirectPort()
 		cfg.HTTPSConfig = &BindConfig{
 			ServerName:     meshCfg.Transport.HTTPS.ServerName,
+			HostHeader:     meshCfg.Transport.HTTPS.HostHeader,
 			MeshSecret:     meshSecret,
 			ListenAddr:     meshCfg.Transport.HTTPS.ListenAddr,
 			LocalPublicKey: localPubKey[:],

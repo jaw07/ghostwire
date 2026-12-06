@@ -107,17 +107,18 @@ Client                                       Server
   |-- TLS 1.3 ClientHello ------------------>  |
   |<- TLS 1.3 ServerHello + Finished --------> |
   |                                            |
-  |-- POST /api/v1/telemetry/{knock} ------->  |  HKDF-derived headers
+  |-- GET /api/v1/telemetry/{knock} -------->  |  WebSocket opening handshake
+  |   Host: {host}                             |  (RFC 6455); path and two
+  |   Upgrade: websocket                       |  headers carry the HKDF tag
+  |   Connection: Upgrade                      |
+  |   Sec-WebSocket-Version: 13                |
+  |   Sec-WebSocket-Key: {base64 nonce}        |  16 random bytes per attempt
   |   X-Request-ID: {hex}                      |
   |   X-Client-Token: {hex}                    |
-  |   Content-Type: application/json           |
-  |   {"session_id":"...","event_count":1}     |  Plausible telemetry
   |                                            |
   |<- 101 Switching Protocols ---------------  |  WebSocket upgrade
   |   Upgrade: websocket                       |
-  |   Sec-WebSocket-Accept: {base64}           |
-  |                                            |
-  |-- [LenMask: 2 bytes] ------------------>   |  Per-session XOR key
+  |   Sec-WebSocket-Accept: {base64}           |  SHA-1(key + RFC GUID)
   |                                            |
   |== WebSocket binary frames ==============>  |  All subsequent traffic
   |   [0x82][len][MASK key][payload]           |  RFC 6455 + MASK bit
@@ -132,17 +133,23 @@ Client                                       Server
 mesh_secret     = 32 bytes (shared across mesh)
 client_pubkey   = 32 bytes (X25519 public key)
 time_window     = floor(unix_timestamp / window_seconds)
-info            = client_pubkey || BigEndian(time_window)
+nonce           = 16 random bytes, sent as Sec-WebSocket-Key
+info            = client_pubkey || BigEndian(time_window) || nonce
 
-knock_material  = HKDF-SHA256(secret=mesh_secret, info=info, length=64)
+knock_material  = HKDF-SHA256(secret=mesh_secret, salt="ghostwire-knock-v2",
+                              info=info, length=64)
 
 path_knock      = knock_material[0:16]    -> hex-encoded in URL path
 request_id      = knock_material[16:32]   -> X-Request-ID header
 client_token    = knock_material[32:48]   -> X-Client-Token header
-reserved        = knock_material[48:64]
+len_mask        = knock_material[48:50]   -> frame length mask (never sent)
 ```
 
-Validation: server recomputes knock for each known client across windows `{W, W-1, W+1}` (clock skew tolerance). Constant-time comparison via `crypto/subtle`. Used knocks stored in replay cache with TTL = 3 * window.
+Validation: server reads the nonce from the request and recomputes the knock for each known client across windows `{W, W-1, W+1}` (clock skew tolerance). Constant-time comparison. Used knocks are stored in a replay cache with TTL = 3 * window. Because every attempt has its own nonce, a node can reconnect immediately; a captured knock replayed verbatim is refused. The client checks that the reply is a 101 with the `Sec-WebSocket-Accept` matching its key; a rejected knock gets a 200 cover page.
+
+This is knock **v2** and is not compatible with earlier builds (which sent a POST with a per-window knock): every node in a mesh must run the same version.
+
+**Through a CDN / domain fronting.** The request is a genuine WebSocket upgrade and everything after it is well-formed WebSocket frames, so it can pass through an HTTP intermediary that proxies WebSockets. `transport.https.server_name` is the TLS SNI; `transport.https.host_header` (`init --host-header`) is the HTTP `Host`. Leave `host_header` empty for a direct connection, or set it to the real service name while `server_name` names the front domain. The client does not verify the TLS certificate it is shown (the WireGuard handshake inside authenticates the peer), and uses Go's standard TLS ClientHello rather than a browser fingerprint.
 
 ### WebSocket frame format
 
@@ -163,7 +170,7 @@ Validation: server recomputes knock for each known client across windows `{W, W-
 | +2+rl  | var  | Padding  | random   | 4-64 bytes from crypto/rand     |
 +--------+------+----------+----------+---------------------------------+
 
-lenMask  = 2 random bytes, sent as first message after WebSocket upgrade
+lenMask  = 2 bytes derived from the knock material by both ends (not sent)
 MaskKey  = 4 random bytes per frame, per RFC 6455 Section 5.3
 Padding length derived from crypto/rand (not from payload content)
 ```
@@ -707,6 +714,7 @@ Relevant config fields / env vars:
 | Setting | Purpose |
 |---------|---------|
 | `transport.https.advertise_endpoint` | host:port enrolling nodes dial for the transport (`init --advertise`) |
+| `transport.https.host_header` | HTTP Host for the transport's WebSocket upgrade when it differs from the SNI (`init --host-header`) |
 | `transport.https.obfuscate` | extra padding-mimicry layer on the transport (pads frames to common HTTPS sizes). Off by default; **must match on all nodes** |
 | `GHOSTWIRE_PASSPHRASE` / `GHOSTWIRE_PASSPHRASE_FILE` | non-interactive config passphrase |
 | `GHOSTWIRE_POLICY_ENFORCE=1` | drop policy-denied packets (default: observe-only) |

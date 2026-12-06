@@ -3,6 +3,7 @@ package https
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -360,19 +361,26 @@ func TestKnockGenerator_ProducesValidKnock(t *testing.T) {
 	if knock.Headers[KnockHeaderClientToken] == "" {
 		t.Error("missing X-Client-Token header")
 	}
-	if knock.Headers[KnockHeaderTimestamp] == "" {
-		t.Error("missing X-Timestamp header")
-	}
-	if knock.Headers["Content-Type"] != "application/json" {
-		t.Error("missing or wrong Content-Type header")
-	}
 
-	// Body should be non-empty JSON
-	if len(knock.Body) == 0 {
-		t.Error("knock body is empty")
+	// The knock is an RFC 6455 opening handshake.
+	if knock.Method != "GET" {
+		t.Errorf("Method = %q, want GET", knock.Method)
 	}
-	if knock.Body[0] != '{' {
-		t.Error("knock body does not look like JSON")
+	if knock.Headers["Upgrade"] != "websocket" || knock.Headers["Connection"] != "Upgrade" {
+		t.Errorf("missing WebSocket upgrade headers: %v", knock.Headers)
+	}
+	if knock.Headers["Sec-WebSocket-Version"] != "13" {
+		t.Error("missing Sec-WebSocket-Version: 13")
+	}
+	nonce, err := base64.StdEncoding.DecodeString(knock.Headers[KnockHeaderNonce])
+	if err != nil || len(nonce) != KnockNonceLength {
+		t.Errorf("Sec-WebSocket-Key is not 16 base64 bytes: %q", knock.Headers[KnockHeaderNonce])
+	}
+	if knock.WebSocketKey != knock.Headers[KnockHeaderNonce] {
+		t.Error("WebSocketKey does not match the header sent")
+	}
+	if len(knock.Body) != 0 {
+		t.Error("a WebSocket upgrade request has no body")
 	}
 }
 
@@ -429,8 +437,9 @@ func TestKnockValidator_TimeWindowSkew(t *testing.T) {
 	currentWindow := now / int64(window.Seconds())
 
 	// Generate knock material for the previous time window
-	kg := NewKnockGenerator(secret, window)
-	prevMaterial := kg.deriveKnockMaterial(pubKey, currentWindow-1)
+	nonce := bytes.Repeat([]byte{0x5a}, KnockNonceLength)
+	wsKey := base64.StdEncoding.EncodeToString(nonce)
+	prevMaterial := deriveKnockMaterial(secret, pubKey, currentWindow-1, nonce)
 
 	pathKnock := hex.EncodeToString(prevMaterial[:16])
 	requestID := hex.EncodeToString(prevMaterial[16:32])
@@ -443,6 +452,7 @@ func TestKnockValidator_TimeWindowSkew(t *testing.T) {
 	}
 	req.Header.Set(KnockHeaderRequestID, requestID)
 	req.Header.Set(KnockHeaderClientToken, clientToken)
+	req.Header.Set(KnockHeaderNonce, wsKey)
 
 	result := kv.Validate(req)
 	if result == nil {
@@ -453,7 +463,7 @@ func TestKnockValidator_TimeWindowSkew(t *testing.T) {
 	}
 
 	// Also test next window
-	nextMaterial := kg.deriveKnockMaterial(pubKey, currentWindow+1)
+	nextMaterial := deriveKnockMaterial(secret, pubKey, currentWindow+1, nonce)
 	req2 := &http.Request{
 		Method: "POST",
 		URL:    &url.URL{Path: KnockPathPrefix + hex.EncodeToString(nextMaterial[:16])},
@@ -461,6 +471,7 @@ func TestKnockValidator_TimeWindowSkew(t *testing.T) {
 	}
 	req2.Header.Set(KnockHeaderRequestID, hex.EncodeToString(nextMaterial[16:32]))
 	req2.Header.Set(KnockHeaderClientToken, hex.EncodeToString(nextMaterial[32:48]))
+	req2.Header.Set(KnockHeaderNonce, wsKey)
 
 	result2 := kv.Validate(req2)
 	if result2 == nil {

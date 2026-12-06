@@ -30,6 +30,7 @@ func newInitCmd() *cobra.Command {
 		advertiseEndpoint string
 		transportMode     string
 		wgPort            int
+		hostHeader        string
 	)
 
 	cmd := &cobra.Command{
@@ -74,6 +75,7 @@ The admin config will be saved to the output directory.`,
 				return fmt.Errorf("invalid --wg-port %d", wgPort)
 			}
 
+			initHostHeader = hostHeader
 			return initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr, advertiseEndpoint, transportMode, wgPort, passphrase)
 		},
 	}
@@ -86,10 +88,14 @@ The admin config will be saved to the output directory.`,
 	cmd.Flags().StringVar(&listenAddr, "listen", ":443", "listen address for HTTPS transport")
 	cmd.Flags().StringVar(&advertiseEndpoint, "advertise", "", "host:port enrolling nodes should dial for the transport (e.g. behind a tunnel/NAT)")
 	cmd.Flags().StringVar(&transportMode, "transport", "https-mimic", "mesh transport: https-mimic (obfuscated, TCP), direct (peer-to-peer WireGuard UDP, lowest latency), hybrid (direct UDP, also accepts https-mimic)")
+	cmd.Flags().StringVar(&hostHeader, "host-header", "", "HTTP Host for the https-mimic WebSocket upgrade when it differs from --server-name (domain fronting: --server-name is the front domain's SNI, --host-header the real service)")
 	cmd.Flags().IntVar(&wgPort, "wg-port", config.DefaultDirectPort, "mesh-wide WireGuard UDP port for the direct/hybrid transports")
 
 	return cmd
 }
+
+// initHostHeader carries init --host-header into the generated config.
+var initHostHeader string
 
 func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr, advertiseEndpoint, transportMode string, wgPort int, passphrase string) error {
 	if transportMode == "" {
@@ -201,6 +207,7 @@ func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr,
 				Active: transportMode,
 				HTTPS: config.HTTPSTransportConfig{
 					ServerName:          serverName,
+					HostHeader:          initHostHeader,
 					AdvertiseEndpoint:   advertiseEndpoint,
 					Fingerprint:         "auto",
 					ListenAddr:          listenAddr,

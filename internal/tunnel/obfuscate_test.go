@@ -42,29 +42,14 @@ func TestObfuscatedTransportRoundTrip(t *testing.T) {
 	defer rawSrv.Close()
 	defer rawCli.Close()
 
-	// WebSocket framing: the client writes the length mask, the server reads
-	// it — do them concurrently since the mask exchange is synchronous.
-	type wsRes struct {
-		ws  *wsConn
-		err error
-	}
-	srvCh := make(chan wsRes, 1)
-	go func() {
-		ws, err := newWSConnServer(rawSrv)
-		srvCh <- wsRes{ws, err}
-	}()
-	cliWS, err := newWSConn(rawCli)
-	if err != nil {
-		t.Fatalf("client ws: %v", err)
-	}
-	sr := <-srvCh
-	if sr.err != nil {
-		t.Fatalf("server ws: %v", sr.err)
-	}
+	// WebSocket framing: both ends hold the length mask their knock derived.
+	mask := [2]byte{0x9c, 0x41}
+	cliWS := newWSConn(rawCli, mask)
+	srvWS := newWSConnServer(rawSrv, mask)
 
 	b := &HTTPSBind{obfuscate: true}
 	client := b.maybeObfuscate(cliWS)
-	server := b.maybeObfuscate(sr.ws)
+	server := b.maybeObfuscate(srvWS)
 
 	big := make([]byte, 1300)
 	for i := range big {
