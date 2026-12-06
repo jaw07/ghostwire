@@ -1,396 +1,351 @@
 # ghostwire
 
-Mesh VPN with traffic obfuscation. WireGuard tunnels wrapped in WebSocket-framed HTTPS to evade DPI. SWIM gossip for peer discovery. CEL policy engine. 24-hour auto-rotating certificates.
+A WireGuard mesh VPN for small teams on hostile or awkward networks. Nodes find each other by gossip, prove who they are with short-lived certificates from the mesh's own CA, and reach each other directly where they can and through a relay where they cannot. The tunnel can run as plain WireGuard UDP for the lowest latency, or wrapped in a TLS WebSocket session where UDP or VPN traffic is blocked.
 
-## Building
+```mermaid
+flowchart LR
+    subgraph siteA["Site A (behind NAT)"]
+        A["Operator laptop"]
+    end
+    subgraph vps["VPS (public address)"]
+        R["Admin / relay<br/>mesh CA, enrollment"]
+    end
+    subgraph siteB["Site B (behind NAT)"]
+        B["Drone companion computer"]
+    end
+    subgraph kasm["Container, no privileges"]
+        K["Userspace node<br/>SOCKS5 + port forwards"]
+    end
+    A <-->|WireGuard| R
+    B <-->|WireGuard| R
+    K <-->|"WireGuard in TLS/WebSocket"| R
+    A <-.->|"direct after hole punch"| B
+```
 
-Go 1.26+ (go.mod pins toolchain go1.26.9; `go` downloads it automatically).
+## What works today
+
+| Area | State |
+|---|---|
+| WireGuard tunnel (wireguard-go), kernel TUN or in-process stack | Working |
+| Transports: direct UDP, HTTPS-mimic (TLS + WebSocket), hybrid | Working; hybrid has no automatic fallback |
+| Enrollment with one-time tokens, CA-pinned | Working |
+| 24-hour certificates, renewed automatically over the mesh | Working |
+| Gossip membership bound to certificates, failure detection | Working |
+| Relay through a reachable node, hole punching | Working; not yet exercised across real NATs |
+| Policy engine (CEL) | Working, **observe-only by default**; only the built-in rules are loaded |
+| Userspace mode (no TUN, no root) | Working |
+| MAVLink / port forwarder, chat, local web GUI | Working |
+| Domain fronting | Handshake and config support it; not tested through a CDN |
+| QUIC, DNS-over-HTTPS, standalone fronting transport | Code exists, not used by the daemon |
+| Post-quantum key exchange, attestation, canary, encrypted logging, secure memory, STUN | Code exists, not used by the daemon |
+
+## Quick start
+
+Go 1.26+ (go.mod pins the toolchain; `go` downloads it).
 
 ```bash
 make build          # current platform
 make release        # linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64
-make test           # tests with race detector
+make test           # tests with the race detector
 ```
 
-## Usage
-
 ```bash
-# Initialize mesh (generates CA, admin cert, encrypted config)
-# --advertise sets the host:port enrolling nodes dial for the transport when it
-# differs from the local listen address (behind a tunnel/NAT). Optional.
-ghostwire init --mesh-name ops --server-name vpn.example.com --listen :8443 \
-  --advertise vpn.example.com:443
+# 1. On the node that will be the admin: create the mesh (CA, admin identity, encrypted config)
+ghostwire init --mesh-name ops --server-name vpn.example.com --listen :8443
 
-# Start daemon (WireGuard tunnel + gossip + transport listener + GUI)
+# 2. Start it
 ghostwire up -f
 
-# Create enrollment token against the RUNNING daemon (no passphrase, honored
-# immediately). enroll create still works offline against the encrypted config.
-# enroll list / enroll revoke <id-prefix> manage tokens offline (with the daemon
-# stopped: a running daemon holds its own copy and overwrites the file).
+# 3. Mint a one-time enrollment token against the running daemon
 ghostwire token create --role operator --expires 1h
 
-# Join from another node
+# 4. On another machine: join, then start
 ghostwire join --token gw_enroll_... --endpoint vpn.example.com:8443
+ghostwire up -f
 
-# Emergency wipe (stops the daemon, then overwrite + rename + delete)
+# Emergency: stop the daemon and overwrite + delete config
 ghostwire panic --wipe-all --force
 ```
 
-GUI runs on `127.0.0.1:9999` (loopback only) with token auth, printed at startup.
+`init`, `up`, `join`, `enroll`, `status` and `token` read the config passphrase from `GHOSTWIRE_PASSPHRASE` or `GHOSTWIRE_PASSPHRASE_FILE` before prompting, so they run without a TTY.
 
-### Low-latency (peer-to-peer) mode
+### Choosing how nodes connect
 
-The default transport, `https-mimic`, carries WireGuard inside a TLS/TCP stream.
-That hides the tunnel but adds TCP's head-of-line blocking: one lost segment
-stalls everything behind it, which shows up as stutter on live video. Where the
-underlay allows UDP, use the direct transport instead:
+The transport is chosen once, at `init`, and every node that joins inherits it.
 
-```bash
-ghostwire init --mesh-name ops --transport direct --wg-port 51820 --listen :8443
+| `init --transport` | Wire format | Use when |
+|---|---|---|
+| `direct` | Plain WireGuard UDP on one mesh-wide port (`--wg-port`, default 51820) | UDP is allowed. Lowest latency; the right choice for live video. |
+| `https-mimic` (default) | WireGuard inside a TLS 1.3 WebSocket session over TCP | UDP or VPN traffic is blocked or watched. |
+| `hybrid` | Sends over direct UDP, also accepts HTTPS-mimic connections | Mixed; there is no automatic fallback between the two yet. |
+
+Useful additions:
+
+| Flag | Purpose |
+|---|---|
+| `init --advertise host:port` | Address joining nodes dial for the admin's transport, when it differs from the listen address (behind NAT or a tunnel). |
+| `init --host-header name` | HTTP Host for the HTTPS-mimic upgrade when it differs from `--server-name` (domain fronting, below). |
+| `up --advertise-ip IP` | Underlay address this node announces to peers (`GHOSTWIRE_ADVERTISE_IP`). Set it on a VPS behind 1:1 NAT, or when the mesh rides another overlay such as Cloudflare Mesh or a site VPN. |
+| `up --userspace` | Run without a TUN device or privileges (below). |
+
+## How a node is put together
+
+```mermaid
+flowchart TB
+    apps["Applications on the host"]
+    subgraph daemon["ghostwire up"]
+        direction TB
+        tun["TUN interface<br/>or in-process TCP/IP stack"]
+        filter["Packet filter<br/>policy verdict per flow, relay turn-around"]
+        wg["WireGuard<br/>Noise IK, per-peer sessions"]
+        bind{"Transport"}
+        udp["Direct UDP"]
+        https["HTTPS-mimic<br/>TLS 1.3 + WebSocket frames"]
+        gossip["Gossip<br/>membership, liveness, relay hints"]
+        routes["Route monitor<br/>direct or via relay"]
+        enroll["Enrollment server<br/>(admin only): /enroll, /renew"]
+        gui["Local GUI + API<br/>127.0.0.1:9999"]
+    end
+    apps --> tun --> filter --> wg --> bind
+    bind --> udp
+    bind --> https
+    gossip -->|"verified peers"| wg
+    gossip --> routes
+    routes -->|"which session carries which peer"| wg
+    gui --- gossip
 ```
 
-Every node then runs plain WireGuard UDP on the one mesh-wide port and peers
-talk to each other directly. The transport is chosen per mesh at `init` and
-inherited by every node that joins. At least one side of each pair must be
-reachable (public address or forwarded UDP port), or both must reach a relay
-(see Relay and NAT below).
+Every packet takes the same path: from the TUN, through the filter, into WireGuard, and out over the mesh's transport. Gossip decides who the peers are; the route monitor decides whether each one is reached over its own WireGuard session or a relay's.
 
-`ghostwire up --advertise-ip <ip>` (or `GHOSTWIRE_ADVERTISE_IP`) sets the
-underlay address a node announces to its peers. Set it on a VPS behind 1:1 NAT
-(to the public IP) or when the mesh runs across another overlay such as
-Cloudflare Mesh or a site VPN (to that overlay's address); otherwise the node
-announces the first private address it finds.
+## Identity
 
-### Non-interactive / headless
+### Certificates
 
-All commands that need the config passphrase read it from `GHOSTWIRE_PASSPHRASE`
-or `GHOSTWIRE_PASSPHRASE_FILE` (e.g. a mounted secret) before falling back to an
-interactive prompt — so `init`/`up`/`join`/`enroll`/`status`/`token` all run
-without a TTY. See [deploy/k8s](deploy/k8s/README.md) for a Kubernetes example.
-
-## Architecture
-
-```
-CLI
-  init | join | up | down | status | enroll | token | panic | version
-Mesh
-  SWIM gossip (UDP 7947, HMAC-SHA256, replay dedup)
-  Path selection: direct when possible, through a relay when not (see Relay and NAT)
-  Hole punching via addresses a relay observes; the STUN code in internal/routing is unused
-  Policy engine (CEL, default-deny; observe-only unless GHOSTWIRE_POLICY_ENFORCE=1)
-  Certificate renewal over the mesh (nodes via /renew, admin renews itself)
-  Gossip membership bound to CA-signed certificates
-Transport
-  HTTPS-mimic: TLS 1.3 -> HTTP POST knock -> 101 WebSocket upgrade -> binary frames
-  Direct UDP: peer-to-peer WireGuard on one mesh-wide port (lowest latency)
-  Hybrid: direct UDP that also accepts HTTPS-mimic connections (no automatic fallback yet)
-  QUIC, domain fronting, DNS-over-HTTPS: packages exist, not wired into the daemon
-Tunnel
-  WireGuard via wireguard-go
-  Custom conn.Bind routes packets through transport layer
-  Peers added dynamically via gossip callbacks
-Crypto
-  Ed25519 signing, X25519 key agreement
-  age + scrypt config encryption
-  Hybrid X25519 + Kyber-768 (post-quantum): package exists, not wired into the daemon
+```mermaid
+flowchart TB
+    ca["Mesh CA (Ed25519, 2 years)<br/>mesh ID = SHA-256 of its public key<br/>held by the admin node"]
+    admin["Admin certificate (24 h)"]
+    node["Node certificate (24 h)"]
+    ext["Signed into every node certificate:<br/>node ID, roles, mesh IP, WireGuard public key, mesh ID"]
+    ca --> admin
+    ca --> node
+    node --- ext
 ```
 
-Also present under `internal/` but not yet started by `ghostwire up`: `attestation` (software binary-hash claims), `canary` (dead-man check-in), `secure` (mlock'd compartments), `logging` (encrypted rotating logs), and the timing-jitter and decoy-traffic halves of `obfuscation`.
-
-## Transport protocol
-
-Session flow as seen on the wire:
-
-```
-Client                                       Server
-  |                                            |
-  |-- TLS 1.3 ClientHello ------------------>  |
-  |<- TLS 1.3 ServerHello + Finished --------> |
-  |                                            |
-  |-- GET /api/v1/telemetry/{knock} -------->  |  WebSocket opening handshake
-  |   Host: {host}                             |  (RFC 6455); path and two
-  |   Upgrade: websocket                       |  headers carry the HKDF tag
-  |   Connection: Upgrade                      |
-  |   Sec-WebSocket-Version: 13                |
-  |   Sec-WebSocket-Key: {base64 nonce}        |  16 random bytes per attempt
-  |   X-Request-ID: {hex}                      |
-  |   X-Client-Token: {hex}                    |
-  |                                            |
-  |<- 101 Switching Protocols ---------------  |  WebSocket upgrade
-  |   Upgrade: websocket                       |
-  |   Sec-WebSocket-Accept: {base64}           |  SHA-1(key + RFC GUID)
-  |                                            |
-  |== WebSocket binary frames ==============>  |  All subsequent traffic
-  |   [0x82][len][MASK key][payload]           |  RFC 6455 + MASK bit
-  |                                            |
-  |   payload = [maskedLen:2][WG pkt][pad]     |  WG pkt + 4-64 rand
-  |                                            |
-```
-
-### Knock derivation
-
-```
-mesh_secret     = 32 bytes (shared across mesh)
-client_pubkey   = 32 bytes (X25519 public key)
-time_window     = floor(unix_timestamp / window_seconds)
-nonce           = 16 random bytes, sent as Sec-WebSocket-Key
-info            = client_pubkey || BigEndian(time_window) || nonce
-
-knock_material  = HKDF-SHA256(secret=mesh_secret, salt="ghostwire-knock-v2",
-                              info=info, length=64)
-
-path_knock      = knock_material[0:16]    -> hex-encoded in URL path
-request_id      = knock_material[16:32]   -> X-Request-ID header
-client_token    = knock_material[32:48]   -> X-Client-Token header
-len_mask        = knock_material[48:50]   -> frame length mask (never sent)
-```
-
-Validation: server reads the nonce from the request and recomputes the knock for each known client across windows `{W, W-1, W+1}` (clock skew tolerance). Constant-time comparison. Used knocks are stored in a replay cache with TTL = 3 * window. Because every attempt has its own nonce, a node can reconnect immediately; a captured knock replayed verbatim is refused. The client checks that the reply is a 101 with the `Sec-WebSocket-Accept` matching its key; a rejected knock gets a 200 cover page.
-
-This is knock **v2** and is not compatible with earlier builds (which sent a POST with a per-window knock): every node in a mesh must run the same version.
-
-**Through a CDN / domain fronting.** The request is a genuine WebSocket upgrade and everything after it is well-formed WebSocket frames, so it can pass through an HTTP intermediary that proxies WebSockets. `transport.https.server_name` is the TLS SNI; `transport.https.host_header` (`init --host-header`) is the HTTP `Host`. Leave `host_header` empty for a direct connection, or set it to the real service name while `server_name` names the front domain. The client does not verify the TLS certificate it is shown (the WireGuard handshake inside authenticates the peer), and uses Go's standard TLS ClientHello rather than a browser fingerprint.
-
-### WebSocket frame format
-
-```
-+--------+------+----------+----------+---------------------------------+
-| Offset | Size | Field    | Value    | Notes                           |
-+--------+------+----------+----------+---------------------------------+
-| 0      | 1    | Opcode   | 0x82     | FIN=1, RSV=000, opcode=binary   |
-| 1      | 1    | Len+Mask | 0x80|len | MASK bit set (client->server)   |
-| 2      | 2    | ExtLen16 | uint16   | Only if Len field == 126        |
-|  or 2  | 8    | ExtLen64 | uint64   | Only if Len field == 127        |
-| var    | 4    | MaskKey  | random   | RFC 6455 masking key            |
-+--------+------+----------+----------+---------------------------------+
-|                   Masked payload (XOR'd with MaskKey)                 |
-+--------+------+----------+----------+---------------------------------+
-| +0     | 2    | RealLen  | XOR'd    | BigEndian(realLen) XOR lenMask  |
-| +2     | var  | Data     | WG pkt   | WireGuard packet (realLen B)    |
-| +2+rl  | var  | Padding  | random   | 4-64 bytes from crypto/rand     |
-+--------+------+----------+----------+---------------------------------+
-
-lenMask  = 2 bytes derived from the knock material by both ends (not sent)
-MaskKey  = 4 random bytes per frame, per RFC 6455 Section 5.3
-Padding length derived from crypto/rand (not from payload content)
-```
-
-DPI sees standard WebSocket binary frames. The XOR-masked length field prevents statistical correlation between frame size and payload size.
-
-## PKI
-
-### Certificate hierarchy
-
-```
-Root CA (Ed25519, 2-year validity, offline)
-  Mesh ID = SHA-256(CA_public_key)       -- 32 bytes, identifies the mesh
-  |
-  +-- Node Certificate (Ed25519, 24-hour validity)
-        Subject CN = node_id
-        IPAddresses = [mesh_ip]
-        Extensions:
-          1.3.6.1.4.1.99999.1.1  NodeID          (string, non-critical)
-          1.3.6.1.4.1.99999.1.2  Roles           (string[], critical)
-          1.3.6.1.4.1.99999.1.3  AllowedNetworks (CIDR+direction, critical)
-          1.3.6.1.4.1.99999.1.4  MeshID          (32 bytes, critical)
-          1.3.6.1.4.1.99999.1.5  Compartment     (string, non-critical)
-          1.3.6.1.4.1.99999.1.6  WGPubKey        (32 bytes X25519, non-critical)
-```
-
-### Enrollment flow
-
-```
-Admin                                            New Node
-  |                                                |
-  |  1. Generate token:                            |
-  |     token = Sign(CA_key, {id, mesh_id,         |
-  |       roles, not_before, not_after, max_uses}) |
-  |                                                |
-  |<--- TLS 1.3 handshake -------------------------| 2. Generate Ed25519 + X25519
-  |     server cert signed by mesh CA,             |
-  |     CA cert included in chain                  |
-  |                                                | 3. Node pins the session:
-  |                                                |    chain must contain a CA with
-  |                                                |    SHA-256(pubkey) == token.mesh_id
-  |                                                |    and the leaf must chain to it
-  |                                                |
-  |<--- POST /enroll {token, pubkey} --------------| 4. Token sent only after pin
-  |                                                |
-  |  5. Validate token signature                   |
-  |     Check expiry, usage count                  |
-  |     Allocate mesh IP                           |
-  |     Issue X.509 certificate                    |
-  |                                                |
-  |--- {cert, ca_cert, peers, -------------------->| 6. Mesh config response
-  |     mesh_secret, transport}                    |
-  |                                                |
-  |                                                | 7. Node re-verifies:
-  |                                                |    SHA-256(ca_cert.pubkey)
-  |                                                |      == token.mesh_id
-  |                                                |    cert chains to ca_cert
-```
-
-Step 3 prevents MITM: the joining node has no CA bundle yet, so the system verifier is disabled and replaced by a `VerifyConnection` hook that pins the TLS chain to the mesh ID embedded in the token (session resumption is disabled so the hook always runs). The one-time enrollment token is never transmitted to an unpinned server. Step 7 repeats the check on the response body before any of it (mesh secret, assigned IP, peer list) is read or stored.
-
-Tokens can be minted two ways:
-- `ghostwire token create` — calls the **running daemon** over its loopback API. The token is added to the in-memory config, so the enrollment server honors it immediately (no restart) and the on-disk config is not decrypted a second time. Preferred for a live admin node.
-- `ghostwire enroll create` — decrypts the admin config offline and appends the token. Use when no daemon is running; a running daemon won't see the new token until it reloads.
-
-Node names must be 1-63 characters of letters, digits, `.`, `_` or `-`, and must be unique. A name already in use is refused unless the token was created for exactly that name (`token create --name <node>`), which is how a node whose certificate lapsed re-enrolls and keeps its mesh IP. The admin node's own name can never be re-issued.
-
-A node's advertised transport endpoint comes from `Transport.HTTPS.AdvertiseEndpoint` (set via `init --advertise`) when present, otherwise the admin host + transport port.
-
-### Certificate renewal
-
-Node certificates live 24 hours and are renewed automatically once fewer than `cert_renewal_threshold` (default 6 h) remain.
-
-- **Nodes** send the request below to the admin's enrollment server **through the tunnel** (the admin's mesh IP and the enrollment port), over TLS pinned to the mesh CA. The node installs the reply only if it is signed by the mesh CA, for its own node ID and its own key.
-- **The admin** holds the CA and reissues its own certificate, at startup and hourly while running.
-
-```
-Node                                           Admin
-  |                                              |
-  |  nonce = random(16 bytes)                    |
-  |  sig = Sign(node_key, "ghostwire-renew-v1:"  |
-  |          "node_id:cert_hash:nonce:ts")       |
-  |                                              |
-  |-- POST /renew -----------------------------> |
-  |   {certificate, node_id, cert_hash,          |
-  |    nonce, ts, sig}                           |
-  |                                              |
-  |                    Certificate issued by     |
-  |                    this CA, not expired by   |
-  |                    more than 7 days          |
-  |                    sig valid for the         |
-  |                    certificate's own key     |
-  |                    ts within 5 min, nonce    |
-  |                    not seen before           |
-  |                    node still in the peer    |
-  |                    list with the same        |
-  |                    WireGuard key             |
-  |                                              |
-  |<- {new_cert, expires_at} -----------------   |
-  |   same key, roles, mesh IP                   |
-```
-
-The server keeps no per-node renewal state: the request carries the certificate being renewed. The membership check is what makes removal stick — a node dropped from the admin's peer list, or re-enrolled under a new key, cannot renew its old certificate. A certificate up to 7 days past expiry is still accepted for renewal and as proof of identity in gossip, so a node that was offline across a renewal is not locked out; past that it must re-enroll with a token created for its name. There is no revocation list: a removed node's last certificate remains usable as gossip identity until it ages out of that window.
-
-## Key derivation
+A node has one 32-byte seed. It yields an Ed25519 key (signatures, certificate) and, from the same seed, an X25519 key (WireGuard):
 
 ```
 seed (32 random bytes)
-  |
-  v
 Ed25519 private key = ed25519.NewKeyFromSeed(seed)
-Ed25519 public key  = private.Public()
-  |
-  v
-h = SHA-512(seed)                    -- 64 bytes
-h[0]  &= 248                        -- clear bottom 3 bits  \
-h[31] &= 127                        -- clear top bit         | RFC 7748 clamping
-h[31] |= 64                         -- set second-to-top bit /
-  |
-  v
-X25519 private key = h[0:32]
-X25519 public key  = ScalarBaseMult(private, basepoint)
-  |
-  v
-WireGuard uses X25519 keypair for Noise IK handshake
-Knock uses X25519 public key as HKDF info component
-  |
-  v
-defer WipeBytes(x25519_private)      -- zeroed after tunnel creation
-WipeBytes(h[:])                      -- SHA-512 intermediate zeroed immediately
+h = SHA-512(seed); clamp h[0:32] per RFC 7748
+X25519 private key  = h[0:32]            (WireGuard, Noise IK)
+X25519 public key   = ScalarBaseMult(private)
 ```
 
-The Ed25519 and X25519 keys are mathematically linked via the birational equivalence between the twisted Edwards curve (Ed25519) and the Montgomery curve (Curve25519). The conversion uses `edwards25519.ScalarBaseMult` followed by `BytesMontgomery()` for the Edwards-to-Montgomery point mapping.
+The CA private key lives in the admin's encrypted config and is loaded by the running admin daemon; it is not offline.
 
-This shared keypair is **intentional and load-bearing**: a node's CA-signed Ed25519 certificate authenticates its WireGuard identity precisely because the WireGuard public key is the birational image of the certificate's Ed25519 public key. The certificate carries the WireGuard key, mesh IP and roles as signed extensions, and the daemon checks them: a peer is admitted from gossip only when its record comes with a certificate from the mesh CA that names exactly that node ID, WireGuard key, mesh IP and roles (see Gossip, "Certificate-bound membership"). Deriving the WireGuard key independently would sever that binding and break peer authentication. Using one Ed25519/X25519 pair for both signatures and Diffie-Hellman is a well-analyzed, accepted construction.
+### Enrollment
+
+A token is a CA-signed blob naming the mesh ID, allowed roles, expiry, use count and optionally a node name. Because it contains the mesh ID, the joining node can authenticate the admin before it sends anything.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant N as Joining node
+    participant A as Admin (enrollment server)
+    Note over N: has only the token
+    N->>A: TLS 1.3 handshake
+    A-->>N: certificate chain ending in the mesh CA
+    Note over N: CA public key must hash to the token's mesh ID,<br/>or the token is never sent
+    N->>A: POST /enroll {token, Ed25519 key, WireGuard key, name}
+    Note over A: token signature, expiry and use count<br/>name valid and not taken<br/>allocate mesh IP, issue 24 h certificate
+    A-->>N: certificate, CA certificate, mesh secret, transport config, peer list
+    Note over N: verify the certificate chains to the pinned CA<br/>save encrypted config
+```
+
+- Node names are 1-63 characters of letters, digits, `.`, `_`, `-`, and unique. A name already in use is refused unless the token was created for exactly that name (`token create --name node-7`); that is how a node re-enrolls and keeps its mesh IP. The admin's own name can never be re-issued.
+- A failed enrollment does not consume a token use.
+- `token create` talks to the running daemon and is honored at once. `enroll create|list|revoke` edit the encrypted config offline and are for when the daemon is stopped (a running daemon holds its own copy and overwrites the file).
+
+### Renewal
+
+Certificates live 24 hours and are renewed when fewer than `cert_renewal_threshold` (default 6 h) remain. Nodes ask the admin through the tunnel; the admin, holding the CA, reissues its own at startup and hourly.
+
+```mermaid
+sequenceDiagram
+    participant N as Node
+    participant A as Admin, reached at its mesh IP
+    N->>A: TLS pinned to the mesh CA
+    N->>A: POST /renew {current certificate, nonce, timestamp,<br/>signature by the certificate's key}
+    Note over A: certificate from this CA, expired by at most 7 days<br/>signature valid, timestamp within 5 min, nonce unused<br/>node still in the peer list with the same WireGuard key
+    A-->>N: new certificate (same key, roles, mesh IP)
+    Note over N: install only if it verifies for its own ID and key<br/>announce it in gossip
+```
+
+The server keeps no per-node renewal state. The membership check is what makes removal stick: a node dropped from the admin's peer list, or re-enrolled under a new key, cannot renew its old certificate. A certificate up to 7 days past expiry is still accepted for renewal and as gossip identity, so a node that was offline is not locked out; past that it must re-enroll. There is no revocation list, so a removed node's last certificate remains usable as gossip identity until it ages out of that window.
 
 ## Gossip
 
-SWIM (Scalable Weakly-consistent Infection-style Membership) over UDP port 7947.
+SWIM-style gossip over UDP port 7947 on the underlay, as JSON datagrams. Every message carries an HMAC-SHA256 tag (truncated to 16 bytes) keyed with the mesh secret, a timestamp checked to within 30 seconds, and is deduplicated against replay. Messages are authenticated but **not encrypted**; that includes chat.
 
-### Protocol cycles
+### Who is a member
 
-```
-Every 2 seconds (probe):
-  1. Pick random alive member M
-  2. Send Ping{seqno, self_state, piggybacked_broadcasts}
-  3. If no Ack within 3s:
-     a. Pick 3 random members as helpers
-     b. Send PingReq{target=M} to each helper
-     c. Helper pings M, forwards Ack back
-  4. If still no Ack after 3s: mark M as suspect
-  5. After 15s suspect timeout: mark M as dead, broadcast
+The HMAC only proves the sender holds the mesh secret, which every enrolled node does. Identity therefore comes from certificates:
 
-Every 1 second (gossip):
-  1. Pick random alive member
-  2. Send Sync (carries a state digest)
-  3. Recipient replies with its full member list
-  4. Merge received state (incarnation + state precedence)
+```mermaid
+flowchart TD
+    rec["Member record arrives"] --> hascert{"Carries a certificate?"}
+    hascert -->|yes| verify{"Issued by the mesh CA, and names exactly this<br/>node ID, WireGuard key, mesh IP and roles?"}
+    verify -->|no| drop["Reject"]
+    verify -->|yes| newer{"Changes an established identity?"}
+    newer -->|"no"| accept["Accept; peer is added to WireGuard and policy"]
+    newer -->|"yes, and the certificate is newer"| accept
+    newer -->|"yes, but the certificate is older"| drop
+    hascert -->|no| known{"Restates an identity already established?"}
+    known -->|yes| state["Accept state and endpoint changes only"]
+    known -->|no| fetch["Reject, and ask the sender for certificates"]
 ```
 
-The Sync digest is currently advisory: each node's digest covers only its own member view (excluding self), so two nodes' digests never match even when in sync, and the recipient always returns the full list. Skipping the list when states agree would require a canonical cluster-state digest.
+- Certificates travel in sync messages, not in pings. A node that hears from a peer it has no trusted record for asks for a sync, and both sides exchange certificates.
+- A node's identity changes only by re-enrollment, which issues a newer certificate. Peers follow it and re-key the tunnel.
+- Peers listed in a node's own config (delivered over the pinned enrollment channel) are trusted until their certificate arrives.
+- What the mesh secret alone still allows: reporting a node suspect or dead (which it refutes), and advertising a wrong underlay endpoint for it (a nuisance; WireGuard still authenticates the peer).
+- `GHOSTWIRE_GOSSIP_CERTS=0` turns the binding off, for a mesh that still has nodes on a build that does not send certificates.
 
-### Certificate-bound membership
+### Failure detection
 
-The HMAC below proves only that a message came from someone holding the shared mesh secret, which every enrolled node does. On its own that would let any one node introduce a peer, or announce a different WireGuard key, mesh IP or `admin` role for an existing one. So identity is bound to certificates:
-
-- A member record is accepted as a **new member, or as a change to a member's key, mesh IP or roles, only with a certificate** from the mesh CA whose signed contents match the record exactly.
-- Records without a certificate (pings, acks, piggybacked updates) can only restate an identity already established, so they can report state (alive/suspect/dead) and endpoints but nothing else.
-- Certificates travel in sync messages, not in pings. A node that hears from a peer it has no trusted record for asks that peer for a sync, and both sides exchange certificates.
-- A node's identity changes only by re-enrollment, which issues a newer certificate; an older, still-valid certificate cannot switch it back. Peers follow the change and re-key the tunnel.
-- Peers listed in a node's own config (delivered by the admin over the pinned enrollment channel) are trusted until their certificate arrives.
-
-What the mesh secret alone still allows: reporting another node suspect or dead (which that node refutes), and advertising a wrong underlay endpoint for it (a nuisance; the WireGuard handshake still authenticates the peer). Setting `GHOSTWIRE_GOSSIP_CERTS=0` disables the binding, for a mesh that still has nodes on a build that does not send certificates.
-
-### Message authentication
-
-```
-HMAC = HMAC-SHA256(mesh_secret,
-  timestamp(8 bytes) ||
-  from(string) ||
-  type(1 byte) ||
-  seqno(8 bytes) ||
-  target(string) ||
-  digest(bytes) ||
-  payload(bytes) ||
-  for each member: nodeID || state || incarnation ||
-                   publicKey || meshIP || transport ||
-                   endpoints || roles    (NUL-separated)
-)[0:16]
-
-Verification:
-  1. Check |now - timestamp| <= 30 seconds
-  2. Constant-time compare HMAC
-  3. Compute msg_hash = SHA-256(from || seqno || timestamp)[0:8]
-  4. Reject if msg_hash in seen set (bounded to 10k entries)
-  5. Add msg_hash to seen set with 30s TTL
+```mermaid
+stateDiagram-v2
+    [*] --> Alive: admitted
+    Alive --> Suspect: direct and indirect probes all fail
+    Suspect --> Alive: answers, is reached by a helper, or refutes
+    Suspect --> Dead: 15 s without refutation
+    Dead --> Alive: refutes with a higher incarnation
 ```
 
-### State merge
+Each node probes a random member every 2 seconds, and every third round re-probes one it holds as suspect or dead. If the probe times out it asks up to three other members to try; only if none of them reaches the target is it suspected. A node that learns it is suspected or declared dead raises its incarnation number, which overrides the rumor everywhere. Replies and broadcasts go to the address a member was last heard from rather than the one it advertises, so a node behind NAT stays reachable for gossip as long as it keeps talking to a public one.
+
+## Transports
+
+### Direct UDP
+
+Standard WireGuard datagrams between peers, with the kernel's batching and segmentation offloads where available. Every node listens on the same mesh-wide port, so a peer's tunnel endpoint is its underlay address plus that port.
+
+### HTTPS-mimic
+
+WireGuard packets carried as WebSocket binary frames inside TLS 1.3 over TCP. To a network observer it is a TLS connection to `server_name`; inside it is a standard WebSocket upgrade followed by binary frames.
+
+```mermaid
+sequenceDiagram
+    participant C as Client node
+    participant S as Server node (transport listener)
+    C->>S: TLS 1.3 handshake (SNI = server_name)
+    C->>S: GET /api/v1/telemetry/{tag} HTTP/1.1<br/>Host, Upgrade: websocket, Sec-WebSocket-Key: {nonce}<br/>X-Request-ID: {tag}, X-Client-Token: {tag}
+    alt tag verifies for a known peer and was not seen before
+        S-->>C: 101 Switching Protocols<br/>Sec-WebSocket-Accept: {SHA-1 of key + RFC 6455 GUID}
+        C->>S: WebSocket binary frames, each one WireGuard packet + padding
+        S->>C: WebSocket binary frames
+    else anything else
+        S-->>C: 200 OK, a plain web page
+    end
+```
+
+The tag is the "knock" that tells a real peer from a prober:
 
 ```
-For incoming member M with incarnation I and state S:
-  If M not in local list: add, trigger onJoin callback
-  If M.incarnation > local.incarnation: update (higher incarnation wins)
-  If M.incarnation == local.incarnation:
-    If M.state > local.state: update (higher state value wins)
-    Where state values: Alive(0) < Suspect(1) < Dead(2) < Left(3)
-  If M.incarnation < local.incarnation: ignore (stale)
+nonce          = 16 random bytes per attempt, sent as Sec-WebSocket-Key
+window         = floor(unix_time / 30)
+material       = HKDF-SHA256(secret = mesh_secret, salt = "ghostwire-knock-v2",
+                             info = client_wireguard_pubkey || window || nonce, 64 bytes)
+
+material[0:16]   -> URL path          material[32:48] -> X-Client-Token
+material[16:32]  -> X-Request-ID      material[48:50] -> frame length mask (never sent)
 ```
 
-A confirmed-dead member is only promoted to dead from the suspect state (SWIM
-refutation): a node that gossips a higher incarnation back to Alive during the
-suspicion window is spared.
+The server recomputes it for each known peer across windows W-1, W, W+1, compares in constant time, and remembers accepted knocks for three windows so a captured one cannot be replayed. Because every attempt has its own nonce, a node can reconnect immediately. This is knock **v2**; every node in a mesh must run a build that speaks it.
 
-## Policy engine
+Frame layout, client to server (server frames omit the mask):
 
-Default-deny. Rules evaluated by priority descending, first match wins.
+| Field | Size | Contents |
+|---|---|---|
+| Opcode | 1 | `0x82` (final, binary) |
+| Length | 1, 3 or 9 | RFC 6455 payload length, MASK bit set |
+| Mask key | 4 | random per frame |
+| Real length | 2 | length of the WireGuard packet, XORed with the length mask |
+| Packet | n | one WireGuard packet |
+| Padding | 4-64 | random bytes, random length |
 
-The enforcer is wired into the WireGuard data path via a filtering TUN wrapper: every packet is evaluated on read (egress) and write (ingress). Enforcement defaults to **observe-only** — denied packets are logged but still pass — so enabling it cannot black-hole a mesh whose peers are still being discovered. Set `GHOSTWIRE_POLICY_ENFORCE=1` to actually drop denied packets. Peers are registered with the enforcer both from config and as they are discovered via gossip.
+With `transport.https.obfuscate` set (it must match on every node) frames are additionally padded up to common HTTPS response sizes. Timing is not altered and no decoy traffic is sent.
+
+What this transport does not do: the client does not verify the server's TLS certificate (the WireGuard handshake inside authenticates the peer, but an active attacker who intercepts TLS can see that the session carries a tunnel); the TLS ClientHello is Go's, not a browser's; and a rejected knock gets a fixed page rather than a real site.
+
+### Domain fronting
+
+Because the handshake is a genuine WebSocket upgrade and everything after it is well-formed frames, the HTTPS-mimic transport can pass through an HTTP intermediary that proxies WebSockets. `transport.https.server_name` is the TLS SNI and `transport.https.host_header` (`init --host-header`) is the HTTP Host, so the two can differ: SNI names the front domain, Host names the service the CDN routes to. This has not been tested through an actual CDN.
+
+## Relay and NAT
+
+Two nodes that are both behind NAT cannot open a connection to each other. A node with the `relay` or `admin` role on a reachable address solves that twice over.
+
+```mermaid
+sequenceDiagram
+    participant A as A (behind NAT)
+    participant R as R (relay, public)
+    participant B as B (behind NAT)
+    A->>R: WireGuard session
+    B->>R: WireGuard session
+    Note over A,B: A and B have no direct link (10 s grace for a new peer)
+    A->>R: packet for B's mesh IP, inside A's session with R
+    R->>B: forwarded inside R's session with B
+    R-->>A: gossip: "I see B at 198.51.100.7:40112"
+    R-->>B: gossip: "I see A at 203.0.113.9:51820"
+    A-)B: WireGuard handshake to B's observed address
+    B-)A: WireGuard handshake to A's observed address
+    Note over A,B: if the NATs let the crossing handshakes through,<br/>traffic moves to the direct path
+    A->>B: direct
+```
+
+**Relaying.** Each node watches the direct WireGuard link to every peer. A link is up if a handshake has completed and something was received in the last 60 seconds (peers send a keepalive every 25). When a link is down, that peer's mesh IP is routed through a relay's session instead, and moved back as soon as the direct link returns. The relay forwards inside the tunnel layer, so its host needs no IP forwarding or routing setup.
+
+- The relay terminates both sessions and so **sees relayed traffic in the clear**. Only members whose certificate carries the relay or admin role are used.
+- A relay never routes through another relay; it must reach the nodes it serves directly. Forwarded packets have their TTL decremented.
+- Under policy enforcement, transit is judged as the sender's egress to the destination, so relaying cannot reach anything the sender could not reach directly.
+- Both ends decide from their own link state. During a one-way failure one side may relay while the other does not, and packets drop until both have noticed.
+- Works over every transport.
+
+**Hole punching** (`direct` and `hybrid`). A relay publishes the underlay address it sees each peer's WireGuard socket at. A node with no direct link to a peer alternates that address with the one the peer advertises, every 30 seconds. It does not work when a NAT assigns a different port per destination (symmetric NAT); those pairs stay on the relay.
+
+## Policy
+
+Default-deny rules, highest priority first, first match wins. A rule matches on subjects (roles, node IDs, compartments), resources (nodes, ports, protocols, direction) and an optional CEL condition.
+
+```mermaid
+flowchart TD
+    pkt["IPv4 packet at the tunnel"] --> cache{"Verdict cached for this flow?"}
+    cache -->|yes| verdict["Apply verdict"]
+    cache -->|no| who["Look up source and destination peers by mesh IP"]
+    who --> rules["Walk rules by priority"]
+    rules --> match{"Subjects, resources and CEL condition all match?"}
+    match -->|yes| effect["Rule's effect: allow or deny"]
+    match -->|"no rule matched"| deny["Deny"]
+    effect --> store["Cache per flow"]
+    deny --> store
+    store --> verdict
+```
+
+Verdicts are cached per flow (direction, addresses, protocol, destination port) and dropped whenever peers or policies change, so a steady stream is not re-evaluated per packet.
+
+**Enforcement is observe-only by default**: denied flows are logged once and still pass. Set `GHOSTWIRE_POLICY_ENFORCE=1` to drop them. Before doing so, note that only the built-in rules below are loaded (there is no policy file yet), and they deny some things you may want, such as ICMP between operators.
+
+| Rule | Who | May reach |
+|---|---|---|
+| admin-full-access | `admin` | everything |
+| relay-forward | `relay` | everything |
+| operator-mesh-access | `operator` | TCP/UDP to operators, relays, admins |
+| sensor-egress-only | `sensor` | TCP/UDP out to collectors and admins |
+| default-deny | everyone | nothing else |
+
+CEL variables: `source_node_id`, `source_roles`, `source_compartment`, `source_ip`, `dest_node_id`, `dest_roles`, `dest_compartment`, `dest_ip`, `dest_port`, `protocol`, `direction`, `metadata`.
 
 ```yaml
 - name: operators-mesh-access
@@ -401,406 +356,130 @@ The enforcer is wired into the WireGuard data path via a filtering TUN wrapper: 
   effect: allow
 ```
 
-### Evaluation path
+Roles, as signed into certificates: `admin` (CA, enrollment, relays), `relay` (forwards for others), `operator`, `sensor`, `endpoint`.
 
+## Userspace mode
+
+`ghostwire up` normally creates a kernel TUN interface, which needs root or `NET_ADMIN` and `/dev/net/tun`. Where those are not available — a Kasm workspace, an unprivileged container or pod — run it with `--userspace` (or `GHOSTWIRE_USERSPACE=1`). The tunnel then ends in a TCP/IP stack inside the ghostwire process: nothing privileged, no change to the host's network.
+
+```mermaid
+flowchart LR
+    subgraph host["Unprivileged host or container"]
+        browser["Browser / tool"] -->|"SOCKS5 127.0.0.1:1080"| gw
+        svc["Local service :3000"]
+        gw["ghostwire up --userspace<br/>in-process TCP/IP stack"] -->|"--expose 8080=127.0.0.1:3000"| svc
+    end
+    gw <-->|"WireGuard"| mesh(("Mesh"))
+    peer["Mesh peer"] -->|"this node's mesh IP :8080"| mesh
 ```
-IP packet arrives on WireGuard interface
-    |
-    v
-Parse IPv4 header
-    |--- src_ip, dst_ip, protocol, src_port, dst_port
-    |
-    v
-Peer cache lookup
-    |--- src_ip --> {node_id, roles, compartment}
-    |--- dst_ip --> {node_id, roles, compartment}
-    |
-    v
-Build Request{source_*, dest_*, protocol, direction}
-    |
-    v
-For each rule (sorted by priority desc):
-    |--- Match subjects?   (roles OR node_ids OR compartments; all fields AND'd)
-    |--- Match resources?  (nodes, ports, protocols, direction)
-    |--- Match condition?  (evaluate CEL program if present)
-    |
-    +--- [all match] --> return rule.effect (Allow or Deny)
-    |
-    +--- [no match]  --> continue to next rule
-    |
-    v
-No rules matched --> Deny (default)
-```
-
-CEL variables available: `source_node_id`, `source_roles`, `source_compartment`, `source_ip`, `dest_node_id`, `dest_roles`, `dest_compartment`, `dest_ip`, `dest_port`, `protocol`, `direction`, `metadata`.
-
-## WireGuard integration
-
-### Custom conn.Bind
-
-WireGuard normally sends/receives UDP datagrams via `conn.Bind`. ghostwire replaces this with `HTTPSBind` that routes packets through the HTTPS transport:
-
-**Outbound (Send):**
-
-```
-WireGuard Send(packet, endpoint)
-    |
-    v
-HTTPSBind.Send
-    |--- Lock connsMu
-    |--- Lookup endpoint in remoteConns map
-    |
-    +--- [exists] ---> reuse TLS connection
-    |
-    +--- [not found]
-    |        |--- Unlock (slow I/O ahead)
-    |        |--- TCP connect
-    |        |--- TLS 1.3 handshake
-    |        |--- HTTP POST knock
-    |        |--- Read 101 response
-    |        |--- Wrap in wsConn (exchange length mask)
-    |        |--- Re-lock, double-check map
-    |        |--- Store connection
-    |        +--- Start receiveLoop goroutine
-    |
-    v
-Write packet --> wsConn --> WebSocket frame --> TLS --> TCP
-```
-
-**Inbound (Receive):**
-
-```
-Incoming TLS connection
-    |
-    v
-HTTPSBind.handleIncoming
-    |--- Buffered read until \r\n\r\n
-    |--- Validate knock (check replay cache)
-    |
-    +--- [invalid] --> serve cover HTML page, close
-    |
-    +--- [valid]
-         |--- Send 101 WebSocket upgrade
-         |--- Wrap in wsConn (read client's length mask)
-         |--- Store in remoteConns
-         +--- Start receiveLoop
-                  |
-                  +---> Read WS frame --> decode --> strip padding
-                  |     Push to recvChan (capacity 256)
-                  |     Loop
-                  |
-                  v
-              WireGuard ReceiveFunc blocks on <-recvChan
-              Returns packet + endpoint to WireGuard
-```
-
-### Peer lifecycle
-
-```
-Node starts
-    |
-    v
-Gossip discovers peer (onJoin callback)
-    |
-    +--- RegisterKnockPeer(pubkey)         Add to knock validator
-    |
-    +--- IpcSet to WireGuard device:
-    |      public_key={hex}
-    |      allowed_ip={mesh_ip}/32
-    |      endpoint={underlay_ip}:8444     Transport port from gossip
-    |      persistent_keepalive_interval=25
-    |
-    v
-WireGuard initiates Noise IK handshake via HTTPSBind.Send
-    |
-    v
-Handshake completes --> encrypted session established
-    |
-    v
-Traffic path:
-    App --> TUN --> WireGuard encrypt --> HTTPSBind --> wsConn --> TLS --> TCP
-```
-
-## Post-quantum key exchange
-
-**Status: library only.** `internal/pqc` implements the exchange below and is tested, but nothing in the daemon calls it yet; the tunnel's key agreement is WireGuard's classical Noise IK. It is kept as the building block for a future PQ-protected transport handshake.
-
-Hybrid X25519 + Kyber-768 (round-3 Kyber via `circl`, which is not wire-compatible with the standardized FIPS 203 ML-KEM). Both must be broken to recover the shared secret.
-
-```
-Alice                                            Bob
-  |                                                |
-  |  x25519_eph = random X25519 keypair            |
-  |  kyber_eph  = random Kyber-768 keypair         |
-  |                                                |
-  |--- x25519_eph.pub, kyber_eph.pub ------------> | 
-  |                                                |
-  |                     x25519_ss = X25519(        |
-  |                       bob_priv, alice_x25519)  |
-  |                     kyber_ss, kyber_ct =       |
-  |                       Kyber.Encapsulate(       |
-  |                         alice_kyber_pub)       |
-  |                                                |
-  |<-- kyber_ct (1088 bytes) ----------------------|
-  |                                                |
-  |  x25519_ss = X25519(                           |
-  |    alice_priv, bob_x25519_pub)                 |
-  |  kyber_ss = Kyber.Decapsulate(                 |
-  |    kyber_ct, alice_kyber_priv)                 |
-  |                                                |
-  |  shared = HKDF-SHA512(                         |  64 bytes
-  |    ikm  = x25519_ss || kyber_ss,               |
-  |    info = label || scheme || x25519_eph ||     |
-  |           kyber_ct || recipient_x25519 ||      |
-  |           recipient_kyber)                     |
-```
-
-The package returns the 64-byte combined secret; splitting it into cipher and MAC keys is left to the caller.
-
-Security: 128-bit classical (X25519) + 128-bit post-quantum (Kyber-768); both must break to recover the secret. The combined key is derived with **HKDF-SHA512 bound to the full handshake transcript** (scheme tag, ephemeral, ciphertext, and both recipient public keys), not a bare hash of the two shared secrets — so an active attacker cannot substitute KEM material without changing the derived key. Kyber/X25519 input lengths are validated before use, since the underlying KEM panics on malformed input (otherwise a remote DoS).
-
-## NAT traversal
-
-```
-Node A (behind NAT)            Relay             Node B (behind NAT)
-  |                              |                  |
-  |  STUN query to               |                  |
-  |  stun.l.google.com:19302     |                  |
-  |<-- external addr A' ---------|                  |
-  |                              |                  |
-  |--- HolePunchReq{A', B'} ---> |                  |
-  |                              |--- forward ----->|
-  |                              |                  |
-  |                              |    STUN query    |
-  |                              |<-- addr B' ------|
-  |                              |                  |
-  |<======= 5 UDP packets at 50ms intervals ======> |
-  |          (both sides send simultaneously)       |
-  |                              |                  |
-  |  NAT mapping opens:          |                  |
-  |  outbound pkt matches        |                  |
-  |  inbound source addr         |                  |
-  |                              |                  |
-  |<=========== direct WireGuard tunnel ==========> |
-  |              (relay no longer needed)           |
-```
-
-NAT classification via STUN:
-
-```
-+----------------------------+----------------------------------------------+
-| Condition                  | Classification                               |
-+----------------------------+----------------------------------------------+
-| no STUN server reachable   | NATUnknown                                   |
-| A1:P1 == local addr        | NATNone           - public IP, no NAT        |
-| A1:P1 == A2:P2             | NATPortRestricted - conservative assumption  |
-| A1:P1 != A2:P2             | NATSymmetric      - not hole-punchable       |
-+----------------------------+----------------------------------------------+
-A1:P1 = external addr from STUN server 1
-A2:P2 = external addr from STUN server 2
-```
-
-Distinguishing full-cone from restricted-cone NAT would need the extra STUN change-request tests; the detector does not run them, so any consistent mapping is treated as port-restricted (still hole-punchable).
-
-## Userspace mode (no TUN, no root)
-
-`ghostwire up` normally creates a kernel TUN interface, which needs root or `NET_ADMIN` and `/dev/net/tun`. Where those are not available — a Kasm workspace, an unprivileged container or pod, a locked-down laptop — run it with `--userspace` (or `GHOSTWIRE_USERSPACE=1`). The tunnel then ends in a TCP/IP stack inside the ghostwire process: nothing privileged, and no change to the host's network.
 
 ```bash
 ghostwire up -f --userspace --socks 127.0.0.1:1080 \
   --expose 5760 --expose udp:14550 --expose 8080=127.0.0.1:3000
 ```
 
-The host's own applications cannot route to mesh addresses in this mode, so the mesh is reached through the daemon:
-
 | | |
 |---|---|
-| `--socks ADDR` | SOCKS5 proxy (no auth, CONNECT) on a local address; default `127.0.0.1:1080`, empty to disable. Point a browser or tool at it to open TCP connections to mesh IPs. It only connects to IP addresses inside the mesh subnet. |
-| `--expose [tcp\|udp:]PORT[=HOST:PORT]` | Makes a local service reachable from the mesh on this node's mesh IP. The target defaults to `127.0.0.1:PORT`. UDP forwards reply to whichever mesh peer sent last (one stream: telemetry, video). |
-| MAVLink links | Link targets are dialed through the mesh, so the forwarder works unchanged. |
+| `--socks ADDR` | SOCKS5 proxy (no auth, CONNECT) into the mesh; default `127.0.0.1:1080`, empty to disable. It only connects to IP addresses inside the mesh subnet. |
+| `--expose [tcp\|udp:]PORT[=HOST:PORT]` | Makes a local service reachable on this node's mesh IP. Target defaults to `127.0.0.1:PORT`. UDP forwards reply to whichever mesh peer sent last (one stream: telemetry, video). |
 
-Everything else is the same: gossip, certificates and renewal, policy, relaying (a userspace node can be a relay), and every transport. An admin in userspace mode also serves the enrollment API on its mesh address, so nodes can renew through the tunnel. What does not work is anything that expects an interface: `ping` to a mesh IP from the host, or applications that cannot use a SOCKS proxy or a forwarded port. Throughput is lower than with a kernel TUN, and the binary carries the network stack (about 3 MB).
+Everything else behaves the same, including relaying and certificate renewal. What does not work is anything that needs an interface: `ping` to a mesh IP from the host, or applications that cannot use a SOCKS proxy or a forwarded port.
 
-## Relay and NAT
+## Port forwarder (MAVLink)
 
-Two nodes that are both behind NAT cannot open a connection to each other. A node with the `relay` or `admin` role on a reachable address (a VPS) solves that in two ways.
+A TCP/UDP forwarder for connecting a ground control station to a flight controller on another mesh node, managed from the GUI or its API. Nothing is configured on the flight-controller side; the tunnel makes it reachable.
 
-**Relaying.** Each node watches the direct WireGuard link to every peer. A link counts as up if a handshake has completed and something was received within the last 60 seconds (peers send a keepalive every 25). When the link to a peer is down — after a 10-second grace for a newly added peer — that peer's mesh IP is routed through a relay's WireGuard session instead, and moved back as soon as the direct link comes up. The relay forwards the packet to the destination peer inside the tunnel layer, so the relay host needs no IP-forwarding or routing configuration.
-
+```mermaid
+flowchart LR
+    gcs["QGroundControl"] -->|"localhost:14550"| link["Forwarder link<br/>on the GCS node"]
+    link -->|"mesh tunnel"| fc["Flight controller<br/>mesh_ip:5760 on the drone node"]
 ```
-A (NAT) ==== WireGuard ====> R (VPS, relay) ==== WireGuard ====> B (NAT)
-          B's mesh IP is                      forwards: destination
-          routed via R                        is a mesh IP, not R's
-```
-
-- The relay terminates both sessions and therefore **sees relayed traffic in the clear**. Only members whose certificate carries the relay or admin role are used.
-- A relay never routes through another relay; a relay must reach the nodes it serves directly. Forwarded packets have their TTL decremented.
-- Under policy enforcement the relay evaluates transit traffic as the sender's egress to the destination peer, so relaying cannot reach anything the sender could not reach directly.
-- Both ends decide independently from their own link state. They normally agree, but during a one-way failure there can be a period where one side relays and the other does not, and packets are dropped until both have noticed.
-- Works with every transport. Over `https-mimic` each node holds one TCP connection to the relay.
-
-**Hole punching** (`direct` and `hybrid` only). A relay publishes, to every member, the underlay address it sees each peer's WireGuard socket at. A node whose direct link to a peer is down tries that address in turn with the one the peer advertises, every 30 seconds. Because both sides do this from the same UDP socket they use to reach the relay, the handshakes cross and most NATs let them through; traffic then moves off the relay onto the direct path. It does not work when a NAT assigns a different port per destination (symmetric NAT) — those pairs stay on the relay.
-
-**Gossip behind NAT.** Gossip replies, probes and broadcasts go to the address a member was last heard from rather than the one it advertises, so a NATed node stays reachable for gossip as long as it keeps talking to a public one. Two NATed nodes learn about each other (and fetch each other's certificate) from the relay.
-
-## Chat
-
-Mesh chat between nodes. Messages are HMAC-authenticated with the mesh secret but **not encrypted**: they travel as plaintext JSON over gossip UDP on the underlay. The displayed sender is the gossip-level origin of the message. Messages broadcast via gossip, displayed in the GUI in real-time via WebSocket.
-
-```
-Node A (GUI)                    Gossip                    Node B (GUI)
-  |                                |                          |
-  |  User types message            |                          |
-  |-- POST /api/chat ------------> |                          |
-  |                                |                          |
-  |  ChatService.Send()            |                          |
-  |  OnSend callback:              |                          |
-  |    json.Marshal(ChatMessage)   |                          |
-  |    gossip.BroadcastPayload(    |                          |
-  |      MsgChat, payload)         |                          |
-  |                                |                          |
-  |    UDP send to all alive ----->|--- UDP to Node B ------> |
-  |    members directly            |                          |
-  |                                |   verifyHMAC (covers     |
-  |                                |     Payload field)       |
-  |                                |   handleCustomBroadcast  |
-  |                                |   ChatService.Receive()  |
-  |                                |   OnReceive callback:    |
-  |                                |     BroadcastChat() ---->|  WebSocket push
-  |                                |                          |  updateChat(msg)
-  |                                |                          |
-```
-
-Chat messages are HMAC-authenticated (the `Payload` field is included in the gossip HMAC computation) and replay-deduplicated. History capped at 200 messages per node.
-
-API:
-- `GET /api/chat?token=` — message history
-- `POST /api/chat?token=` — send `{"text":"..."}`
-- WebSocket type `"chat"` — real-time push `{sender, text, timestamp}`
-
-## MAVLink port forwarder
-
-Configurable TCP/UDP port forwarder for connecting a ground control station (GCS) to a flight controller (FC) on another mesh node. Managed via the GUI or REST API. No configuration needed on the FC node — the mesh tunnel makes it reachable.
-
-```
-GCS Node                        Mesh                        FC Node
-  |                               |                           |
-  |  QGroundControl               |                           |  ArduPilot / PX4
-  |  connects to                  |                           |  listening on
-  |  localhost:14550              |                           |  :5760
-  |       |                       |                           |
-  |       v                       |                           |
-  |  Forwarder link               |                           |
-  |  (TCP or UDP)                 |                           |
-  |       |                       |                           |
-  |       +-- TUN/gw0 ----------> | WireGuard encrypt ------->|
-  |                               | HTTPS-mimic transport     |
-  |                               | WebSocket frames          |
-  |                               |                           |
-  |                               |             TCP/UDP dial  |
-  |                               |             mesh_ip:5760  |
-  |                               |                     |     |
-  |                               |                     v     |
-  |                               |              Flight Controller
-  |                               |                           |
-  |       <-- telemetry ----------|<-- WireGuard decrypt <----|
-  |       ATTITUDE, GPS, etc      |                           |
-```
-
-### Setup
-
-From the GUI on the GCS node:
-1. Open MAVLink panel → "+ Connect to Flight Controller"
-2. Select the drone node from the dropdown (populated from gossip peers)
-3. Set FC port (default 5760), protocol (TCP/UDP), GCS listen port (default 14550)
-4. Click Connect
-
-Or via API:
 
 ```bash
-# Create link
-curl -X POST "http://localhost:9999/api/mavlink/links?token=..." \
+curl -X POST "http://127.0.0.1:9999/api/mavlink/links?token=..." \
   -H 'Content-Type: application/json' \
-  -d '{"name":"drone-1","protocol":"tcp","listen_addr":"0.0.0.0:14550","target_addr":"10.99.0.2:5760"}'
-
-# List active links
-curl "http://localhost:9999/api/mavlink/links?token=..."
-
-# Remove link
-curl -X DELETE "http://localhost:9999/api/mavlink/links?token=...&name=drone-1"
+  -d '{"name":"drone-1","protocol":"tcp","listen_addr":"127.0.0.1:14550","target_addr":"10.100.0.2:5760"}'
+curl "http://127.0.0.1:9999/api/mavlink/links?token=..."
+curl -X DELETE "http://127.0.0.1:9999/api/mavlink/links?token=...&name=drone-1"
 ```
 
-### Link types
+It forwards bytes and does not parse or validate MAVLink. The GUI's "Connect to Flight Controller" form listens on `0.0.0.0`, so anything that can reach that port on the GCS host can talk to the flight controller; use the API with a loopback `listen_addr` if that is not what you want. UDP links reply to whichever client sent last.
 
-| Protocol | Use case | How it works |
-|----------|----------|-------------|
-| TCP | ArduPilot SITL, most FC connections | Accept on listen, dial target, bidirectional `io.Copy` |
-| UDP | MAVLink UDP broadcast, some FC configs | Listen for datagrams, forward to target, return path tracked |
+## GUI and chat
 
-### Packet parser
+`ghostwire up` serves a web UI and API on `127.0.0.1:9999`, guarded by a token printed at startup: peers, status, chat, forwarder links, enrollment tokens, and a disconnect button that shuts the daemon down. Chat messages go to every member over gossip; they are authenticated with the mesh secret and shown with the gossip-level sender, but they are **not encrypted** on the underlay.
 
-Extracts headers from MAVLink v1 and v2 packets for logging and routing:
+## Throughput
 
+Measured with the benchmarks in `internal/tunnel` on one 16-core Apple Silicon laptop, sender and receiver sharing the machine, no real network in between. They show what the software costs, not what a link will deliver: on a real path the underlay is almost always the limit.
+
+| Path | Measured | |
+|---|---|---|
+| Userspace mode, WireGuard over localhost UDP, TCP stream | 110 MB/s (~880 Mbit/s) | in-process TCP/IP stack on both ends |
+| Two nodes, direct, in-memory link | 207 MB/s (~1.6 Gbit/s) | in-process stacks; bounds the userspace path |
+| Same two nodes through a relay | 186 MB/s (~1.5 Gbit/s) | relaying costs about 10% |
+| HTTPS-mimic transport alone (TLS + framing, loopback TCP) | 433 MB/s (~3.5 Gbit/s) | per-packet cost about 3.4 µs |
+| HTTPS-mimic with `obfuscate` | 365 MB/s (~2.9 Gbit/s) | |
+
+Not measured here: a kernel-TUN node over direct UDP (it needs root), which avoids the in-process stack and is the fastest configuration. For live video the number that matters is not throughput but loss behavior: over `direct`, a lost packet is just lost; over `https-mimic` (TCP), one lost segment stalls everything behind it until it is retransmitted.
+
+```bash
+go test ./internal/tunnel/ -run xxx -bench Throughput -benchtime 3s
 ```
-MAVLink v1:  [FE][len][seq][sysid][compid][msgid:1][payload][crc]
-MAVLink v2:  [FD][len][incompat][compat][seq][sysid][compid][msgid:3][payload][crc]
-```
 
-System IDs: 1-200 drones, 200-254 ground stations, 255 default GCS.
+## Files and settings
 
-## Roles
-
-| Role | Access |
-|------|--------|
-| admin | Full mesh, CA ops, enrollment |
-| relay | Full mesh, forwards for NAT'd nodes |
-| operator | Operators, relays, admin |
-| sensor | Egress-only to collectors |
-| endpoint | Network endpoint, receives traffic |
-
-## Config
-
-age encryption, scrypt KDF (N=2^18, r=8, p=1), ChaCha20-Poly1305. No magic bytes.
-Note: the scrypt work factor needs ~256 MiB of RAM per decrypt/encrypt — size container memory limits accordingly.
+Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM per encrypt or decrypt; size container limits accordingly) and written atomically.
 
 ```
 ~/.config/gw/
-  admin.enc     # admin config + CA key
-  config.enc    # node config
-  ca.crt        # CA certificate
-  daemon-api    # loopback API URL + token, written by `up` for `token create`
+  admin.enc     admin config, including the CA key
+  config.enc    node config
+  ca.crt        CA certificate
+  daemon-api    loopback API URL and token, written by `up` for `token create`
 ```
-
-Relevant config fields / env vars:
 
 | Setting | Purpose |
-|---------|---------|
-| `transport.https.advertise_endpoint` | host:port enrolling nodes dial for the transport (`init --advertise`) |
-| `transport.https.host_header` | HTTP Host for the transport's WebSocket upgrade when it differs from the SNI (`init --host-header`) |
-| `transport.https.obfuscate` | extra padding-mimicry layer on the transport (pads frames to common HTTPS sizes). Off by default; **must match on all nodes** |
-| `GHOSTWIRE_PASSPHRASE` / `GHOSTWIRE_PASSPHRASE_FILE` | non-interactive config passphrase |
+|---|---|
+| `transport.active` | `direct`, `https-mimic` or `hybrid` (`init --transport`) |
+| `transport.direct.listen_port` | mesh-wide WireGuard UDP port (`init --wg-port`) |
+| `transport.https.server_name` | TLS SNI for HTTPS-mimic (`init --server-name`) |
+| `transport.https.host_header` | HTTP Host when it differs from the SNI (`init --host-header`) |
+| `transport.https.listen_addr` | enrollment server address (`init --listen`) |
+| `transport.https.transport_listen_addr` | HTTPS-mimic tunnel listener (default `:8444`) |
+| `transport.https.advertise_endpoint` | address joining nodes dial for the admin's transport (`init --advertise`) |
+| `transport.https.obfuscate` | pad frames to common HTTPS sizes; must match on all nodes |
+| `GHOSTWIRE_PASSPHRASE`, `GHOSTWIRE_PASSPHRASE_FILE` | non-interactive config passphrase |
+| `GHOSTWIRE_ADVERTISE_IP` | underlay address to announce (`up --advertise-ip`) |
+| `GHOSTWIRE_USERSPACE=1` | userspace mode (`up --userspace`) |
 | `GHOSTWIRE_POLICY_ENFORCE=1` | drop policy-denied packets (default: observe-only) |
+| `GHOSTWIRE_GOSSIP_CERTS=0` | accept gossip membership on the mesh secret alone |
 
-When `obfuscate` is set, post-knock connections are wrapped with a length-prefixed, padded frame layer (`internal/obfuscation`). Only size-mimicry is applied on the tunnel — timing jitter and decoy traffic (also in that package) are deliberately left off here, since they add latency and waste bandwidth on a live VPN. The flag changes the on-wire framing, so every peer must agree on it.
+`ghostwire panic --wipe-config|--wipe-logs|--wipe-all --force` kills the daemon and overwrites, renames and deletes the files. Overwriting is not effective on copy-on-write filesystems or SSDs; rely on full-disk encryption for that.
 
-Secure delete: random overwrite, zero overwrite, rename to random filename, unlink. Not effective on CoW filesystems (APFS, Btrfs).
+## Limits worth knowing
 
-## Deployment
+- The mesh secret is shared by every node and never rotated. It authenticates gossip messages and the HTTPS-mimic knock; it no longer decides who is a member.
+- No revocation list. Removing a node from the admin's peer list stops its renewals; its last certificate is honored as gossip identity for up to 7 days past expiry.
+- A relay sees the traffic it relays.
+- Policy is observe-only unless switched on, and cannot yet be configured beyond the built-in rules. Only IPv4 is carried.
+- `ghostwire up` runs in the foreground only. `ghostwire status` reads the config; it does not query the running daemon.
+- The daemon binds fixed ports for gossip (7947/udp) and the GUI (9999/tcp), so one daemon per host.
+- Not yet exercised across real NATs, through a real CDN, or inside a real Kasm workspace. The in-process and loopback tests cover the logic, not those environments.
 
-`deploy/k8s/` has a Kubernetes manifest (ghostwire server + a Cloudflare `cloudflared` connector for enrollment) and a runbook. CI builds/tests on push; tagging `vX.Y.Z` publishes a multi-arch image to GHCR and release binaries (`.github/workflows`).
+## Deployment and testing
 
-## Docker testing
+`deploy/k8s/` has a Kubernetes manifest (ghostwire plus a Cloudflare `cloudflared` connector for enrollment) and a runbook. CI builds and tests on every push and pull request; tagging `vX.Y.Z` publishes a multi-arch image to GHCR and release binaries.
 
 ```bash
-docker compose -f docker-compose.test.yml build
+make test                                             # unit and in-process integration tests
+docker compose -f docker-compose.test.yml build       # three-container mesh
 bash testdata/mesh-test/run-mesh-test.sh
 ```
-
-3 containers (admin, relay, operator) on a bridge network. Tests init, enroll, join, daemon start, WireGuard tunnel, mesh overlay ping, gossip discovery, network degradation (tc netem 50ms latency + 5% loss), panic wipe. The compose file publishes ports 9901-9903, but the GUI binds to loopback inside each container, so it is not reachable from the host through them.
 
 ## Requirements
 
 - Go 1.26+
-- Root/admin for the TUN device, or `--userspace` to run without either
-- macOS, Linux, or Windows
-- Docker (optional, for integration tests)
+- Root or `NET_ADMIN` for the TUN device, or `--userspace` to run without either
+- macOS, Linux or Windows
+- Docker, optionally, for the container mesh test

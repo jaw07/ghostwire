@@ -21,7 +21,7 @@ import (
 	"github.com/ghostwire/ghostwire/internal/transport/https"
 )
 
-func selfSignedTLS(t *testing.T) *tls.Config {
+func selfSignedTLS(t testing.TB) *tls.Config {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -49,7 +49,7 @@ type bindNode struct {
 	pub  []byte
 }
 
-func newBindNode(t *testing.T, secret []byte, mutate func(*BindConfig)) *bindNode {
+func newBindNode(t testing.TB, secret []byte, mutate func(*BindConfig)) *bindNode {
 	t.Helper()
 	pub := make([]byte, 32)
 	rand.Read(pub)
@@ -70,7 +70,7 @@ func newBindNode(t *testing.T, secret []byte, mutate func(*BindConfig)) *bindNod
 }
 
 // listen starts the node's transport listener on a loopback port.
-func (n *bindNode) listen(t *testing.T) string {
+func (n *bindNode) listen(t testing.TB) string {
 	t.Helper()
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
