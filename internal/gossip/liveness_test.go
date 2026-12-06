@@ -8,10 +8,10 @@ import (
 
 // startNode starts a gossip instance on a loopback port with fast timers and
 // returns it with the member record other nodes should use to reach it.
-func startNode(t *testing.T, id string, ip string) (*Gossip, *Member) {
+func startNode(t *testing.T, id string, ip string, setup ...func(*Config, *Member)) (*Gossip, *Member) {
 	t.Helper()
 	self := &Member{NodeID: id, MeshIP: netip.MustParseAddr(ip), State: StateAlive}
-	g, err := New(&Config{
+	cfg := &Config{
 		BindAddr:         "127.0.0.1:0",
 		GossipInterval:   50 * time.Millisecond,
 		ProbeInterval:    40 * time.Millisecond,
@@ -20,7 +20,11 @@ func startNode(t *testing.T, id string, ip string) (*Gossip, *Member) {
 		IndirectChecks:   3,
 		RetransmitMult:   4,
 		MeshSecret:       []byte("liveness-test-secret"),
-	}, self)
+	}
+	for _, fn := range setup {
+		fn(cfg, self) // applied before the node starts
+	}
+	g, err := New(cfg, self)
 	if err != nil {
 		t.Fatal(err)
 	}

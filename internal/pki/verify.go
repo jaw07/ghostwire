@@ -53,10 +53,32 @@ type VerifiedPeer struct {
 	WireGuardPubKey [32]byte
 }
 
+// ExpiryGrace is how long past its NotAfter a node certificate is still
+// accepted as proof of identity (for gossip membership and for requesting a
+// renewal). Certificates live 24 hours and are renewed over the mesh; the
+// grace keeps a node that was offline or partitioned across a renewal from
+// being locked out, while still bounding how long a removed node's last
+// certificate stays useful.
+const ExpiryGrace = 7 * 24 * time.Hour
+
 // VerifyCertificate validates a peer certificate and extracts its information
 func (v *Verifier) VerifyCertificate(cert *x509.Certificate) (*VerifiedPeer, error) {
-	// Check time validity
+	return v.VerifyCertificateAt(cert, time.Now())
+}
+
+// VerifyIdentity validates a certificate as proof of a node's identity,
+// tolerating expiry by up to ExpiryGrace.
+func (v *Verifier) VerifyIdentity(cert *x509.Certificate) (*VerifiedPeer, error) {
 	now := time.Now()
+	if now.After(cert.NotAfter) && now.Sub(cert.NotAfter) <= ExpiryGrace {
+		now = cert.NotAfter
+	}
+	return v.VerifyCertificateAt(cert, now)
+}
+
+// VerifyCertificateAt validates a peer certificate as of the given time.
+func (v *Verifier) VerifyCertificateAt(cert *x509.Certificate, now time.Time) (*VerifiedPeer, error) {
+	// Check time validity
 	if now.Before(cert.NotBefore) {
 		return nil, ErrCertNotYetValid
 	}
