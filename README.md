@@ -53,8 +53,8 @@ ghostwire init --mesh-name ops --transport direct --wg-port 51820 --listen :8443
 Every node then runs plain WireGuard UDP on the one mesh-wide port and peers
 talk to each other directly. The transport is chosen per mesh at `init` and
 inherited by every node that joins. At least one side of each pair must be
-reachable (public address or forwarded UDP port); there is no relay or hole
-punching yet.
+reachable (public address or forwarded UDP port), or both must reach a relay
+(see Relay and NAT below).
 
 `ghostwire up --advertise-ip <ip>` (or `GHOSTWIRE_ADVERTISE_IP`) sets the
 underlay address a node announces to its peers. Set it on a VPS behind 1:1 NAT
@@ -76,8 +76,8 @@ CLI
   init | join | up | down | status | enroll | token | panic | version
 Mesh
   SWIM gossip (UDP 7947, HMAC-SHA256, replay dedup)
-  Routing table (direct / relay): built from gossip and logged; not used for forwarding
-  NAT traversal (STUN + hole punch): package exists, not wired into the daemon
+  Path selection: direct when possible, through a relay when not (see Relay and NAT)
+  Hole punching via addresses a relay observes; the STUN code in internal/routing is unused
   Policy engine (CEL, default-deny; observe-only unless GHOSTWIRE_POLICY_ENFORCE=1)
   Certificate renewal over the mesh (nodes via /renew, admin renews itself)
   Gossip membership bound to CA-signed certificates
@@ -601,6 +601,28 @@ A2:P2 = external addr from STUN server 2
 ```
 
 Distinguishing full-cone from restricted-cone NAT would need the extra STUN change-request tests; the detector does not run them, so any consistent mapping is treated as port-restricted (still hole-punchable).
+
+## Relay and NAT
+
+Two nodes that are both behind NAT cannot open a connection to each other. A node with the `relay` or `admin` role on a reachable address (a VPS) solves that in two ways.
+
+**Relaying.** Each node watches the direct WireGuard link to every peer. A link counts as up if a handshake has completed and something was received within the last 60 seconds (peers send a keepalive every 25). When the link to a peer is down — after a 10-second grace for a newly added peer — that peer's mesh IP is routed through a relay's WireGuard session instead, and moved back as soon as the direct link comes up. The relay forwards the packet to the destination peer inside the tunnel layer, so the relay host needs no IP-forwarding or routing configuration.
+
+```
+A (NAT) ==== WireGuard ====> R (VPS, relay) ==== WireGuard ====> B (NAT)
+          B's mesh IP is                      forwards: destination
+          routed via R                        is a mesh IP, not R's
+```
+
+- The relay terminates both sessions and therefore **sees relayed traffic in the clear**. Only members whose certificate carries the relay or admin role are used.
+- A relay never routes through another relay; a relay must reach the nodes it serves directly. Forwarded packets have their TTL decremented.
+- Under policy enforcement the relay evaluates transit traffic as the sender's egress to the destination peer, so relaying cannot reach anything the sender could not reach directly.
+- Both ends decide independently from their own link state. They normally agree, but during a one-way failure there can be a period where one side relays and the other does not, and packets are dropped until both have noticed.
+- Works with every transport. Over `https-mimic` each node holds one TCP connection to the relay.
+
+**Hole punching** (`direct` and `hybrid` only). A relay publishes, to every member, the underlay address it sees each peer's WireGuard socket at. A node whose direct link to a peer is down tries that address in turn with the one the peer advertises, every 30 seconds. Because both sides do this from the same UDP socket they use to reach the relay, the handshakes cross and most NATs let them through; traffic then moves off the relay onto the direct path. It does not work when a NAT assigns a different port per destination (symmetric NAT) — those pairs stay on the relay.
+
+**Gossip behind NAT.** Gossip replies, probes and broadcasts go to the address a member was last heard from rather than the one it advertises, so a NATed node stays reachable for gossip as long as it keeps talking to a public one. Two NATed nodes learn about each other (and fetch each other's certificate) from the relay.
 
 ## Chat
 

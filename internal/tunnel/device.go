@@ -65,6 +65,9 @@ type Config struct {
 
 	// HTTPS transport config (required if TransportMode is "https" or "hybrid")
 	HTTPSConfig *BindConfig
+
+	// Relay makes this node forward packets between peers (see relay.go).
+	Relay bool
 }
 
 // SetPacketFilter attaches a PacketFilter (e.g. the policy enforcer) to the
@@ -151,7 +154,12 @@ func New(cfg *Config) (*Device, error) {
 
 	// Wrap the TUN so the policy enforcer can filter packets in both
 	// directions. With no filter attached this is a transparent pass-through.
-	filterTUN := newFilteredTUN(tunDev)
+	var filterTUN *filteredTUN
+	if cfg.Relay {
+		filterTUN = newRelayTUN(tunDev, cfg.MeshIP, cfg.MeshPrefix)
+	} else {
+		filterTUN = newFilteredTUN(tunDev)
+	}
 
 	// Create WireGuard device
 	wgDev := device.NewDevice(filterTUN, wgBind, logger)
@@ -213,6 +221,11 @@ func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret [
 		MeshPrefix:    meshPrefix,
 		MTU:           1420,
 		LogLevel:      1,
+	}
+	for _, role := range meshCfg.Roles {
+		if role == "relay" || role == "admin" {
+			cfg.Relay = true
+		}
 	}
 
 	// Derive local public key for transport authentication (knock)

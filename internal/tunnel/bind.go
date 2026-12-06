@@ -450,6 +450,15 @@ func (b *HTTPSBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	// Create receive function. recvChan is never closed (that would race with
 	// in-flight sends from receiveLoop); shutdown is signalled via done.
 	recvFunc := func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+		// Shutdown takes priority over queued packets, and is reported as
+		// net.ErrClosed: that is the error wireguard-go stops its receive
+		// routine on. (Any other error makes it retry for several seconds,
+		// and a packet still in the queue would restart that count.)
+		select {
+		case <-done:
+			return 0, net.ErrClosed
+		default:
+		}
 		select {
 		case pkt := <-recvChan:
 			n := copy(bufs[0], pkt.data)
@@ -457,7 +466,7 @@ func (b *HTTPSBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 			eps[0] = pkt.endpoint
 			return 1, nil
 		case <-done:
-			return 0, io.EOF
+			return 0, net.ErrClosed
 		}
 	}
 

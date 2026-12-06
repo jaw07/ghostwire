@@ -73,6 +73,9 @@ const (
 	MsgSyncResp
 	MsgBroadcast
 	MsgChat
+	// MsgEndpoints carries, from a relay, the underlay address it observes
+	// each peer's tunnel at. Peers behind NAT use it to aim at each other.
+	MsgEndpoints
 )
 
 // Message is a gossip protocol message
@@ -120,6 +123,12 @@ type Gossip struct {
 	seenMsgs   map[uint64]int64 // hash -> expiry unix nano
 	seenMsgsMu sync.Mutex
 
+	// seenAt is the address each member's messages last arrived from. A node
+	// behind NAT advertises an address nobody else can reach; replies and
+	// broadcasts to it have to go to where it was actually heard from.
+	seenAt   map[string]seenAddr
+	seenAtMu sync.RWMutex
+
 	// certSyncs rate-limits certificate fetches per source address.
 	certSyncs   map[string]time.Time
 	certSyncsMu sync.Mutex
@@ -154,6 +163,8 @@ func New(cfg *Config, self *Member) (*Gossip, error) {
 		suspicion: make(map[string]*time.Timer),
 		seenMsgs:  make(map[uint64]int64),
 	}
+
+	g.seenAt = make(map[string]seenAddr)
 
 	// Certificate-bound membership (see MemberList.merge).
 	if cfg.VerifyMember != nil {
@@ -251,11 +262,8 @@ func (g *Gossip) BroadcastPayload(msgType MessageType, payload []byte) {
 	// Send directly to all alive members
 	members := g.members.AliveMembers()
 	for _, m := range members {
-		if len(m.Endpoints) > 0 {
-			addr, err := net.ResolveUDPAddr("udp", m.Endpoints[0])
-			if err == nil {
-				g.sendTo(msg, addr)
-			}
+		if addr, ok := g.addrOf(m); ok {
+			g.sendTo(msg, addr)
 		}
 	}
 }
@@ -371,7 +379,52 @@ func (g *Gossip) receiveLoop() {
 	}
 }
 
+type seenAddr struct {
+	addr net.Addr
+	at   time.Time
+}
+
+// seenAddrTTL is how long an observed source address is preferred over the
+// advertised one. Members probe each other every few seconds, so a live
+// member's entry is always much fresher than this.
+const seenAddrTTL = 90 * time.Second
+
+// addrOf returns where to send a message for member m: the address it was
+// recently heard from if any, otherwise its advertised endpoint.
+func (g *Gossip) addrOf(m *Member) (net.Addr, bool) {
+	g.seenAtMu.RLock()
+	seen, ok := g.seenAt[m.NodeID]
+	g.seenAtMu.RUnlock()
+	if ok && time.Since(seen.at) < seenAddrTTL {
+		return seen.addr, true
+	}
+	if len(m.Endpoints) == 0 {
+		return nil, false
+	}
+	addr, err := net.ResolveUDPAddr("udp", m.Endpoints[0])
+	if err != nil {
+		return nil, false
+	}
+	return addr, true
+}
+
 func (g *Gossip) handleMessage(msg *Message, from net.Addr) {
+	if msg.From != "" && msg.From != g.self.NodeID {
+		g.seenAtMu.Lock()
+		if len(g.seenAt) > 4096 {
+			g.seenAt = make(map[string]seenAddr)
+		}
+		g.seenAt[msg.From] = seenAddr{addr: from, at: time.Now()}
+		g.seenAtMu.Unlock()
+	}
+	// A record in this message was refused for want of a certificate: the
+	// sender knows that node, so ask it for certificates once we are done.
+	defer func() {
+		if g.certSyncs != nil && g.members.needCert.Swap(false) {
+			g.requestCertificates(from)
+		}
+	}()
+
 	// With certificate-bound membership a node we have no trusted record for
 	// cannot be admitted from a ping: ask it for a sync, which carries
 	// certificates (and gives it ours).
@@ -396,7 +449,7 @@ func (g *Gossip) handleMessage(msg *Message, from net.Addr) {
 		g.handleSyncResp(msg)
 	case MsgBroadcast:
 		g.handleBroadcast(msg)
-	case MsgChat:
+	case MsgChat, MsgEndpoints:
 		g.handleCustomBroadcast(msg)
 	}
 }
@@ -653,8 +706,8 @@ func (g *Gossip) probe(ctx context.Context, target *Member) bool {
 		ping.Members = append(ping.Members, broadcast.Members...)
 	}
 
-	addr, err := net.ResolveUDPAddr("udp", target.Endpoints[0])
-	if err != nil {
+	addr, ok := g.addrOf(target)
+	if !ok {
 		return false
 	}
 
@@ -709,8 +762,7 @@ func (g *Gossip) indirectProbe(target *Member) {
 	}
 
 	for _, helper := range helpers {
-		if len(helper.Endpoints) > 0 {
-			addr, _ := net.ResolveUDPAddr("udp", helper.Endpoints[0])
+		if addr, ok := g.addrOf(helper); ok {
 			g.sendTo(pingReq, addr)
 		}
 	}
@@ -827,8 +879,9 @@ func (g *Gossip) gossipRound() {
 		Timestamp: time.Now().UnixNano(),
 	}
 
-	addr, _ := net.ResolveUDPAddr("udp", target.Endpoints[0])
-	g.sendTo(sync, addr)
+	if addr, ok := g.addrOf(target); ok {
+		g.sendTo(sync, addr)
+	}
 }
 
 func (g *Gossip) syncWith(endpoint string) {
