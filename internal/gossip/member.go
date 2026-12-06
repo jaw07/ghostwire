@@ -124,6 +124,33 @@ type MemberList struct {
 	onJoin   func(*Member)
 	onLeave  func(*Member)
 	onUpdate func(*Member)
+
+	// onRefute is called with the local member after it raised its
+	// incarnation to refute a suspect/dead rumor about itself.
+	onRefute func(*Member)
+}
+
+// maxIncarnation bounds accepted incarnation numbers. Refutation needs room to
+// go one higher, and a record at the top of the range could never be replaced.
+const maxIncarnation = 1 << 62
+
+// Touch records a successful direct probe of a member: its round-trip time and
+// the time it was last heard from. (Merge ignores same-incarnation records, so
+// probe results have to be applied directly.)
+func (ml *MemberList) Touch(nodeID string, rtt time.Duration) {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	if m, ok := ml.members[nodeID]; ok {
+		m.RTT = rtt
+		m.LastSeen = time.Now()
+	}
+}
+
+// NonAliveMembers returns members currently held as suspect or dead.
+func (ml *MemberList) NonAliveMembers() []*Member {
+	return ml.Members(func(m *Member) bool {
+		return m.State == StateSuspect || m.State == StateDead
+	})
 }
 
 // NewMemberList creates a new member list
@@ -181,8 +208,25 @@ func (ml *MemberList) Merge(m *Member) bool {
 	ml.mu.Lock()
 	defer ml.mu.Unlock()
 
-	// Don't overwrite ourselves
+	// An incarnation this large can never be superseded (and cannot be
+	// refuted without overflowing); no honest node reaches it.
+	if m.Incarnation > maxIncarnation {
+		return false
+	}
+
+	// Don't overwrite ourselves. But if another node believes we are suspect
+	// or dead, refute it: take an incarnation above the one the rumor carries
+	// so our next ping/ack (which always includes our own record) overrides it
+	// everywhere. Without this a single lost probe marked a healthy node dead
+	// for the lifetime of the mesh.
 	if m.NodeID == ml.self.NodeID {
+		if m.State != StateAlive && m.Incarnation >= ml.self.Incarnation {
+			ml.self.Incarnation = m.Incarnation + 1
+			ml.self.State = StateAlive
+			if ml.onRefute != nil {
+				go ml.onRefute(ml.self.Clone())
+			}
+		}
 		return false
 	}
 

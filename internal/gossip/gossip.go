@@ -108,6 +108,9 @@ type Gossip struct {
 	seenMsgs   map[uint64]int64 // hash -> expiry unix nano
 	seenMsgsMu sync.Mutex
 
+	stopOnce   sync.Once
+	probeTicks uint64 // probe rounds so far; every few rounds re-check a non-alive member
+
 	// Custom message handler
 	onCustomMessage   func(msgType MessageType, from string, payload []byte)
 	onCustomMessageMu sync.RWMutex
@@ -136,6 +139,12 @@ func New(cfg *Config, self *Member) (*Gossip, error) {
 		seenMsgs:  make(map[uint64]int64),
 	}
 
+	// When we refute a rumor about ourselves, push the new incarnation out
+	// promptly instead of waiting for it to ride along on the next ping.
+	ml.onRefute = func(self *Member) {
+		g.Broadcast([]*Member{self})
+	}
+
 	return g, nil
 }
 
@@ -157,10 +166,18 @@ func (g *Gossip) Start() error {
 
 // Stop shuts down the gossip protocol
 func (g *Gossip) Stop() error {
-	close(g.shutdown)
-	if g.conn != nil {
-		g.conn.Close()
-	}
+	g.stopOnce.Do(func() {
+		close(g.shutdown)
+		if g.conn != nil {
+			g.conn.Close()
+		}
+		g.suspicionMu.Lock()
+		for id, timer := range g.suspicion {
+			timer.Stop()
+			delete(g.suspicion, id)
+		}
+		g.suspicionMu.Unlock()
+	})
 	g.wg.Wait()
 	return nil
 }
@@ -239,8 +256,10 @@ func (g *Gossip) handleCustomBroadcast(msg *Message) {
 		h(msg.Type, msg.From, []byte(msg.Payload))
 	}
 
-	// Re-queue to propagate to other peers.
-	g.queueBroadcast(msg)
+	// Payload messages are delivered directly to every member by
+	// BroadcastPayload. They are not re-queued: the broadcast queue only
+	// piggybacks member records, so a queued payload propagated nothing and
+	// just delayed real membership updates.
 }
 
 func (g *Gossip) queueBroadcast(msg *Message) {
@@ -335,7 +354,9 @@ func (g *Gossip) handleMessage(msg *Message, from net.Addr) {
 	case MsgPing:
 		g.handlePing(msg, from)
 	case MsgPingReq:
-		g.handlePingReq(msg, from)
+		// Probing on a peer's behalf waits for an ack that only this receive
+		// loop can deliver, so it must not run on the loop itself.
+		go g.handlePingReq(msg, from)
 	case MsgAck, MsgNack:
 		g.handleAck(msg)
 	case MsgSync:
@@ -363,6 +384,9 @@ func (g *Gossip) handlePing(msg *Message, from net.Addr) {
 		Members:   []*Member{g.members.Self()},
 		Timestamp: time.Now().UnixNano(),
 	}
+
+	// If we hold the sender as suspect or dead, tell it so it can refute.
+	ack.Members = g.appendRumorAbout(ack.Members, msg.From)
 
 	// Piggyback pending broadcasts (extract members from broadcast messages)
 	for _, broadcast := range g.getBroadcasts(5) {
@@ -432,8 +456,9 @@ func (g *Gossip) handleAck(msg *Message) {
 		g.members.Merge(m)
 	}
 
-	// Clear suspicion if this was from a suspected node
-	if msg.Target != "" {
+	// A helper's ack means it reached the target: clear suspicion. A nack
+	// means the opposite and must not.
+	if msg.Type == MsgAck && msg.Target != "" {
 		g.clearSuspicion(msg.Target)
 	}
 }
@@ -465,12 +490,26 @@ func (g *Gossip) handleSyncResp(msg *Message) {
 }
 
 func (g *Gossip) handleBroadcast(msg *Message) {
+	updated := false
 	for _, m := range msg.Members {
 		if g.members.Merge(m) {
-			// Re-broadcast if we updated our state
-			g.queueBroadcast(msg)
+			updated = true
 		}
 	}
+	// Re-broadcast once if we learned anything.
+	if updated {
+		g.queueBroadcast(msg)
+	}
+}
+
+// appendRumorAbout adds our record of nodeID to members when we hold that node
+// as suspect or dead, so a message addressed to it carries the rumor it needs
+// to refute.
+func (g *Gossip) appendRumorAbout(members []*Member, nodeID string) []*Member {
+	if rec := g.members.Get(nodeID); rec != nil && rec.State != StateAlive {
+		members = append(members, rec)
+	}
+	return members
 }
 
 // probeLoop periodically probes random members
@@ -491,6 +530,22 @@ func (g *Gossip) probeLoop() {
 }
 
 func (g *Gossip) probeRandom() {
+	// Every third round, re-check a member we hold as suspect or dead. Alive
+	// members are the only ones probed otherwise, so without this two nodes
+	// that lost each other (a partition longer than the suspicion timeout)
+	// would never speak again. The ping carries our record of the target; if
+	// it is up it refutes and comes back alive.
+	g.probeTicks++
+	if g.probeTicks%3 == 0 {
+		if down := g.members.NonAliveMembers(); len(down) > 0 {
+			target := down[int(g.probeTicks/3)%len(down)]
+			ctx, cancel := context.WithTimeout(context.Background(), g.cfg.ProbeTimeout)
+			g.probe(ctx, target)
+			cancel()
+			return
+		}
+	}
+
 	target := g.members.RandomMember()
 	if target == nil {
 		return
@@ -531,6 +586,9 @@ func (g *Gossip) probe(ctx context.Context, target *Member) bool {
 		Timestamp: time.Now().UnixNano(),
 	}
 
+	// If we hold the target as suspect or dead, tell it so it can refute.
+	ping.Members = g.appendRumorAbout(ping.Members, target.NodeID)
+
 	// Piggyback broadcasts (extract members from broadcast messages)
 	for _, broadcast := range g.getBroadcasts(3) {
 		ping.Members = append(ping.Members, broadcast.Members...)
@@ -548,15 +606,11 @@ func (g *Gossip) probe(ctx context.Context, target *Member) bool {
 	case <-ctx.Done():
 		return false
 	case ack := <-ackCh:
-		// Update RTT
-		rtt := time.Since(start)
-		g.members.Merge(&Member{
-			NodeID:      target.NodeID,
-			State:       StateAlive,
-			Incarnation: target.Incarnation,
-			LastSeen:    time.Now(),
-			RTT:         rtt,
-		})
+		// The target answered us directly: record the RTT and, if we only
+		// suspected it, clear that. (A member already declared dead comes back
+		// through refutation — the higher incarnation in its ack below.)
+		g.members.Touch(target.NodeID, time.Since(start))
+		g.clearSuspicion(target.NodeID)
 
 		// Process ack payload
 		for _, m := range ack.Members {
@@ -602,16 +656,30 @@ func (g *Gossip) indirectProbe(target *Member) {
 		}
 	}
 
-	// Wait for any ack
+	// Wait for a helper to confirm it reached the target. Nacks arrive on the
+	// same channel and mean the helper could not; once every helper has said
+	// no there is nothing left to wait for.
 	timeout := time.NewTimer(g.cfg.ProbeTimeout * 2)
 	defer timeout.Stop()
 
-	select {
-	case <-timeout.C:
-		g.suspect(target)
-	case <-ackCh:
-		// Target is alive via indirect probe
-		g.clearSuspicion(target.NodeID)
+	nacks := 0
+	for {
+		select {
+		case <-timeout.C:
+			g.suspect(target)
+			return
+		case reply := <-ackCh:
+			if reply.Type == MsgAck {
+				// Target is alive via indirect probe
+				g.clearSuspicion(target.NodeID)
+				return
+			}
+			nacks++
+			if nacks >= len(helpers) {
+				g.suspect(target)
+				return
+			}
+		}
 	}
 }
 
