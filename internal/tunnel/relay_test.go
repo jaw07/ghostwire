@@ -165,7 +165,7 @@ type relayTestNode struct {
 	ip   netip.Addr
 }
 
-func newRelayTestNode(t *testing.T, name, ip string, relay bool) *relayTestNode {
+func newRelayTestNode(t testing.TB, name, ip string, relay bool) *relayTestNode {
 	t.Helper()
 	var priv [32]byte
 	copy(priv[:], []byte(name+"-ghostwire-relay-test-key-seed!!"))
@@ -205,7 +205,7 @@ func newRelayTestNode(t *testing.T, name, ip string, relay bool) *relayTestNode 
 }
 
 // peerWith adds other as a peer; an empty endpoint makes this side passive.
-func (n *relayTestNode) peerWith(t *testing.T, id string, other *relayTestNode, endpoint string) {
+func (n *relayTestNode) peerWith(t testing.TB, id string, other *relayTestNode, endpoint string) {
 	t.Helper()
 	cfg := &PeerConfig{NodeID: id, PublicKey: other.pub, MeshIP: other.ip}
 	if endpoint != "" {

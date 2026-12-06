@@ -14,7 +14,7 @@ import (
 	"golang.org/x/crypto/curve25519"
 )
 
-func freeUDPPort(t *testing.T) int {
+func freeUDPPort(t testing.TB) int {
 	t.Helper()
 	c, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -26,7 +26,7 @@ func freeUDPPort(t *testing.T) int {
 
 // newUserspaceDevice builds a Device the way the daemon does (tunnel.New, real
 // UDP on localhost), but with the in-process network stack: no root needed.
-func newUserspaceDevice(t *testing.T, ip string, port int) *Device {
+func newUserspaceDevice(t testing.TB, ip string, port int) *Device {
 	t.Helper()
 	var priv [32]byte
 	rand.Read(priv[:])
@@ -59,7 +59,7 @@ func newUserspaceDevice(t *testing.T, ip string, port int) *Device {
 	return d
 }
 
-func userspacePair(t *testing.T) (a, b *Device) {
+func userspacePair(t testing.TB) (a, b *Device) {
 	t.Helper()
 	portA, portB := freeUDPPort(t), freeUDPPort(t)
 	a = newUserspaceDevice(t, "10.77.0.1", portA)
