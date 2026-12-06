@@ -35,7 +35,7 @@ flowchart LR
 | Policy engine (CEL) | Working, **observe-only by default**; only the built-in rules are loaded |
 | Userspace mode (no TUN, no root) | Working |
 | MAVLink / port forwarder, chat, local web GUI | Working |
-| Domain fronting | Handshake and config support it; not tested through a CDN |
+| Behind a CDN (Cloudflare Tunnel), domain fronting | Working through Cloudflare; fronting only within one zone |
 | QUIC, DNS-over-HTTPS, standalone fronting transport | Code exists, not used by the daemon |
 | Post-quantum key exchange, attestation, canary, encrypted logging, secure memory, STUN | Code exists, not used by the daemon |
 
@@ -206,6 +206,7 @@ flowchart TD
     known -->|no| fetch["Reject, and ask the sender for certificates"]
 ```
 
+- Gossip is sent both to a member's underlay address and, through the tunnel, to its mesh IP, so it keeps working when no underlay UDP path exists (behind a CDN, or when two nodes only reach each other through a relay).
 - Certificates travel in sync messages, not in pings. A node that hears from a peer it has no trusted record for asks for a sync, and both sides exchange certificates.
 - A node's identity changes only by re-enrollment, which issues a newer certificate. Peers follow it and re-key the tunnel.
 - Peers listed in a node's own config (delivered over the pinned enrollment channel) are trusted until their certificate arrives.
@@ -279,9 +280,31 @@ With `transport.https.obfuscate` set (it must match on every node) frames are ad
 
 What this transport does not do: the client does not verify the server's TLS certificate (the WireGuard handshake inside authenticates the peer, but an active attacker who intercepts TLS can see that the session carries a tunnel); the TLS ClientHello is Go's, not a browser's; and a rejected knock gets a fixed page rather than a real site.
 
-### Domain fronting
+### Behind a CDN
 
-Because the handshake is a genuine WebSocket upgrade and everything after it is well-formed frames, the HTTPS-mimic transport can pass through an HTTP intermediary that proxies WebSockets. `transport.https.server_name` is the TLS SNI and `transport.https.host_header` (`init --host-header`) is the HTTP Host, so the two can differ: SNI names the front domain, Host names the service the CDN routes to. This has not been tested through an actual CDN.
+Because the handshake is a genuine WebSocket upgrade and everything after it is well-formed frames, the HTTPS-mimic transport passes through an HTTP intermediary that proxies WebSockets. Tested through Cloudflare: a node whose only path to the admin was a Cloudflare Tunnel hostname enrolled, brought the tunnel up, gossiped, renewed its certificate and carried traffic, with the admin's transport port and all underlay UDP blocked.
+
+```mermaid
+flowchart LR
+    node["Node"] -->|"TLS to the CDN edge<br/>SNI: gw.example.com"| edge["CDN edge"]
+    edge -->|"WebSocket upgrade<br/>proxied to the origin"| conn["cloudflared<br/>or origin server"]
+    conn -->|"TLS, certificate not verified"| admin["Admin transport listener :8444"]
+```
+
+```bash
+ghostwire init --mesh-name ops --transport https-mimic \
+  --server-name gw.example.com --advertise gw.example.com:443 --listen :8443
+```
+
+Point the CDN (for Cloudflare Tunnel: an ingress rule for `gw.example.com` to `https://<admin>:8444` with origin certificate verification off) at the admin's transport listener. Things that make this work, and that the test turned up:
+
+- The client offers only HTTP/1.1 in TLS. Offered HTTP/2, an edge selects it and the upgrade request is no longer valid.
+- A node is admitted to the admin's tunnel the moment it enrolls, not when gossip first hears from it. Behind a CDN there is no UDP path for gossip until the tunnel exists.
+- Gossip is sent to a member's mesh IP through the tunnel as well as to its underlay address, so membership, liveness and certificate renewal all work with no direct path at all.
+- Enrollment itself (`join --endpoint`) is a plain HTTPS request to the admin's enrollment port and needs its own route: a second hostname on the CDN, or direct access during provisioning.
+- The CDN terminates the outer TLS, so it can see that the session is a WebSocket carrying opaque binary frames. The WireGuard packets inside remain end to end.
+
+**Domain fronting.** `transport.https.server_name` is the TLS SNI and `transport.https.host_header` (`init --host-header`) is the HTTP Host, so they can differ. On Cloudflare this works between hostnames of the same zone (a request with SNI `docs.example.com` and Host `gw.example.com` reached the origin) and is refused with 403 across zones. It hides which hostname is being used, not which domain.
 
 ## Relay and NAT
 
@@ -431,6 +454,8 @@ All figures are from one 16-core Apple Silicon laptop, with every node on the sa
 | HTTPS-mimic transport alone (TLS + framing, loopback TCP) | 433 MB/s (~3.5 Gbit/s) |
 | HTTPS-mimic with `obfuscate` | 365 MB/s (~2.9 Gbit/s) |
 
+**Through Cloudflare** — one node reaching the admin only via a Cloudflare Tunnel hostname, from a home connection with 4.3 Mbit/s of uplink: about 4 Mbit/s in each direction (the uplink was the limit), round-trip times of 60-100 ms, no loss over 120 pings.
+
 What to take from it: with a kernel TUN the tunnel is far faster than any link it will run over, relaying roughly halves the ceiling, and userspace mode is the slow configuration at a little under 1 Gbit/s. For live video the number that matters is not throughput but loss behavior: over `direct`, a lost packet is just lost; over `https-mimic` (TCP), one lost segment stalls everything behind it until it is retransmitted.
 
 ```bash
@@ -477,7 +502,7 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 - Policy is observe-only unless switched on, and cannot yet be configured beyond the built-in rules. Only IPv4 is carried.
 - `ghostwire up` runs in the foreground only. `ghostwire status` reads the config; it does not query the running daemon.
 - The daemon binds fixed ports for gossip (7947/udp) and the GUI (9999/tcp), so one daemon per host.
-- Relay, hole punching, fallback, renewal and userspace mode are exercised in containers behind Linux NAT routers (`testdata/nat-test`), all on one host. Not yet exercised over the internet, against consumer or carrier-grade NATs, through a real CDN, or inside a real Kasm workspace.
+- Relay, hole punching, fallback, renewal and userspace mode are exercised in containers behind Linux NAT routers (`testdata/nat-test`), all on one host. The HTTPS-mimic transport has been run through Cloudflare over the internet. Not yet exercised against consumer or carrier-grade NATs, or inside a real Kasm workspace.
 
 ## Deployment and testing
 

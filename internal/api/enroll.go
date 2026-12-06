@@ -31,6 +31,7 @@ type EnrollmentServer struct {
 	configMu    sync.RWMutex
 	meshSecret  []byte
 	saveConfig  func(*config.AdminConfig) error
+	onEnroll    func(config.PeerConfig)
 
 	limiter *enrollLimiter
 
@@ -121,6 +122,13 @@ type ServerConfig struct {
 	CA          *pki.CertificateAuthority
 	MeshSecret  []byte
 	SaveConfig  func(*config.AdminConfig) error
+
+	// OnEnroll is called after a node has been enrolled (or re-enrolled) and
+	// the config saved. The daemon uses it to admit the node to the tunnel
+	// immediately, rather than waiting to hear about it through gossip —
+	// which the node cannot reach us with until it has a tunnel if this
+	// admin is only reachable over the HTTPS transport.
+	OnEnroll func(config.PeerConfig)
 }
 
 // NewEnrollmentServer creates a new enrollment server
@@ -130,6 +138,7 @@ func NewEnrollmentServer(cfg *ServerConfig) (*EnrollmentServer, error) {
 		adminConfig: cfg.AdminConfig,
 		meshSecret:  cfg.MeshSecret,
 		saveConfig:  cfg.SaveConfig,
+		onEnroll:    cfg.OnEnroll,
 		// Allow up to 10 enrollment attempts per minute from a single source IP.
 		limiter: newEnrollLimiter(10, time.Minute),
 	}
@@ -419,6 +428,10 @@ func (s *EnrollmentServer) handleEnroll(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, http.StatusInternalServerError, "persist_failed",
 			fmt.Sprintf("could not persist enrollment state: %v", saveErr))
 		return
+	}
+
+	if s.onEnroll != nil {
+		s.onEnroll(newPeer)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

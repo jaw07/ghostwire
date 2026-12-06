@@ -225,8 +225,10 @@ func TestKnockReplayRefused(t *testing.T) {
 func TestKnockIsWebSocketHandshakeWithFronting(t *testing.T) {
 	tlsCfg := selfSignedTLS(t)
 	sni := make(chan string, 1)
+	alpn := make(chan []string, 1)
 	tlsCfg.GetConfigForClient = func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 		sni <- h.ServerName
+		alpn <- h.SupportedProtos
 		return nil, nil
 	}
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", tlsCfg)
@@ -264,6 +266,11 @@ func TestKnockIsWebSocketHandshakeWithFronting(t *testing.T) {
 
 	if got := <-sni; got != "front.example" {
 		t.Errorf("TLS SNI = %q, want front.example", got)
+	}
+	// An HTTP/2-capable edge must not be given the chance to pick h2: the
+	// upgrade that follows is HTTP/1.1.
+	if got := <-alpn; len(got) != 1 || got[0] != "http/1.1" {
+		t.Errorf("ALPN offered = %v, want only http/1.1", got)
 	}
 	req := <-reqCh
 	if req.Host != "hidden.example" {

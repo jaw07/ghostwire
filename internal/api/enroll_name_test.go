@@ -204,3 +204,28 @@ func TestAdminEndpointsDirectTransport(t *testing.T) {
 		t.Errorf("https-mimic: endpoints = %v, want [0.0.0.0:8444]", got)
 	}
 }
+
+// The daemon is told about a node the moment it enrolls (so it can admit the
+// node to the tunnel without waiting for gossip), and only when enrollment
+// actually succeeded.
+func TestOnEnrollCalledForSuccessfulEnrollmentOnly(t *testing.T) {
+	ts := newTestSetup(t, 5)
+	var got []config.PeerConfig
+	ts.server.onEnroll = func(p config.PeerConfig) { got = append(got, p) }
+
+	rec, wg := enrollAs(t, ts.server, ts.tokenStr, "node-a")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enroll: %d", rec.Code)
+	}
+	if len(got) != 1 || got[0].NodeID != "node-a" || got[0].PublicKey != wg || got[0].MeshIP == "" {
+		t.Fatalf("OnEnroll got %+v", got)
+	}
+
+	// Refused (name taken) and invalid attempts must not announce anything.
+	enrollAs(t, ts.server, ts.tokenStr, "node-a")
+	enrollAs(t, ts.server, ts.tokenStr, "bad name")
+	enrollAs(t, ts.server, "not-a-token", "node-b")
+	if len(got) != 1 {
+		t.Fatalf("OnEnroll was called for a failed enrollment: %+v", got[1:])
+	}
+}

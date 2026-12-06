@@ -74,6 +74,11 @@ func (m *MeshNet) Dial(network, address string, timeout time.Duration) (net.Conn
 	return m.DialContext(ctx, network, address)
 }
 
+// ListenPacket opens a UDP socket on a port of this node's mesh IP.
+func (m *MeshNet) ListenPacket(port int) (net.PacketConn, error) {
+	return m.net.ListenUDP(&net.UDPAddr{Port: port})
+}
+
 // ListenTCP listens on a TCP port of this node's mesh IP.
 func (m *MeshNet) ListenTCP(port int) (net.Listener, error) {
 	return m.net.ListenTCP(&net.TCPAddr{Port: port})
