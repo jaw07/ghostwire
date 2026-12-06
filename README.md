@@ -31,7 +31,7 @@ flowchart LR
 | Enrollment with one-time tokens, CA-pinned | Working |
 | 24-hour certificates, renewed automatically over the mesh | Working |
 | Gossip membership bound to certificates, failure detection | Working |
-| Relay through a reachable node, hole punching | Working; not yet exercised across real NATs |
+| Relay through a reachable node, hole punching | Working; tested across Linux NAT routers in containers |
 | Policy engine (CEL) | Working, **observe-only by default**; only the built-in rules are loaded |
 | Userspace mode (no TUN, no root) | Working |
 | MAVLink / port forwarder, chat, local web GUI | Working |
@@ -313,7 +313,7 @@ sequenceDiagram
 - Both ends decide from their own link state. During a one-way failure one side may relay while the other does not, and packets drop until both have noticed.
 - Works over every transport.
 
-**Hole punching** (`direct` and `hybrid`). A relay publishes the underlay address it sees each peer's WireGuard socket at. A node with no direct link to a peer alternates that address with the one the peer advertises, every 30 seconds. It does not work when a NAT assigns a different port per destination (symmetric NAT); those pairs stay on the relay.
+**Hole punching** (`direct` and `hybrid`). A relay publishes the underlay address it sees each peer's WireGuard socket at. A node with no direct link to a peer alternates that address with the one the peer advertises, every 30 seconds. It does not work when a NAT assigns a different port per destination (symmetric NAT); those pairs stay on the relay. It can also fail against a router that accepts unsolicited packets on its WAN side instead of dropping them: the far node's first packet then occupies the port mapping the real flow needs. Routers with an ordinary inbound firewall are unaffected.
 
 ## Policy
 
@@ -411,19 +411,30 @@ It forwards bytes and does not parse or validate MAVLink. The GUI's "Connect to 
 
 ## Throughput
 
-Measured with the benchmarks in `internal/tunnel` on one 16-core Apple Silicon laptop, sender and receiver sharing the machine, no real network in between. They show what the software costs, not what a link will deliver: on a real path the underlay is almost always the limit.
+All figures are from one 16-core Apple Silicon laptop, with every node on the same machine. They show what the software costs, not what a link will deliver: on a real path the underlay is almost always the limit.
 
-| Path | Measured | |
-|---|---|---|
-| Userspace mode, WireGuard over localhost UDP, TCP stream | 110 MB/s (~880 Mbit/s) | in-process TCP/IP stack on both ends |
-| Two nodes, direct, in-memory link | 207 MB/s (~1.6 Gbit/s) | in-process stacks; bounds the userspace path |
-| Same two nodes through a relay | 186 MB/s (~1.5 Gbit/s) | relaying costs about 10% |
-| HTTPS-mimic transport alone (TLS + framing, loopback TCP) | 433 MB/s (~3.5 Gbit/s) | per-packet cost about 3.4 µs |
-| HTTPS-mimic with `obfuscate` | 365 MB/s (~2.9 Gbit/s) | |
+**Kernel TUN, direct UDP** — containers with real interfaces and NAT routers (`testdata/nat-test`), measured with iperf3 over 6 seconds:
 
-Not measured here: a kernel-TUN node over direct UDP (it needs root), which avoids the in-process stack and is the fastest configuration. For live video the number that matters is not throughput but loss behavior: over `direct`, a lost packet is just lost; over `https-mimic` (TCP), one lost segment stalls everything behind it until it is retransmitted.
+| Path | Measured |
+|---|---|
+| Node behind NAT to the relay | about 16 Gbit/s |
+| Two NATed nodes, direct after hole punching (through both NAT routers) | about 16 Gbit/s |
+| The same two nodes through the relay | about 8.5 Gbit/s |
+
+**In-process** — Go benchmarks in `internal/tunnel`, which need no privileges:
+
+| Path | Measured |
+|---|---|
+| Userspace mode, WireGuard over localhost UDP, TCP stream | 110 MB/s (~880 Mbit/s) |
+| Two in-process nodes, direct | 207 MB/s (~1.6 Gbit/s) |
+| The same two through a relay | 186 MB/s (~1.5 Gbit/s) |
+| HTTPS-mimic transport alone (TLS + framing, loopback TCP) | 433 MB/s (~3.5 Gbit/s) |
+| HTTPS-mimic with `obfuscate` | 365 MB/s (~2.9 Gbit/s) |
+
+What to take from it: with a kernel TUN the tunnel is far faster than any link it will run over, relaying roughly halves the ceiling, and userspace mode is the slow configuration at a little under 1 Gbit/s. For live video the number that matters is not throughput but loss behavior: over `direct`, a lost packet is just lost; over `https-mimic` (TCP), one lost segment stalls everything behind it until it is retransmitted.
 
 ```bash
+bash testdata/nat-test/run.sh                                       # needs Docker
 go test ./internal/tunnel/ -run xxx -bench Throughput -benchtime 3s
 ```
 
@@ -454,6 +465,7 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 | `GHOSTWIRE_USERSPACE=1` | userspace mode (`up --userspace`) |
 | `GHOSTWIRE_POLICY_ENFORCE=1` | drop policy-denied packets (default: observe-only) |
 | `GHOSTWIRE_GOSSIP_CERTS=0` | accept gossip membership on the mesh secret alone |
+| `GHOSTWIRE_CERT_RENEW_THRESHOLD` | override `cert_renewal_threshold` (a duration; longer than 24h forces a renewal at startup, used by the tests) |
 
 `ghostwire panic --wipe-config|--wipe-logs|--wipe-all --force` kills the daemon and overwrites, renames and deletes the files. Overwriting is not effective on copy-on-write filesystems or SSDs; rely on full-disk encryption for that.
 
@@ -465,7 +477,7 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 - Policy is observe-only unless switched on, and cannot yet be configured beyond the built-in rules. Only IPv4 is carried.
 - `ghostwire up` runs in the foreground only. `ghostwire status` reads the config; it does not query the running daemon.
 - The daemon binds fixed ports for gossip (7947/udp) and the GUI (9999/tcp), so one daemon per host.
-- Not yet exercised across real NATs, through a real CDN, or inside a real Kasm workspace. The in-process and loopback tests cover the logic, not those environments.
+- Relay, hole punching, fallback, renewal and userspace mode are exercised in containers behind Linux NAT routers (`testdata/nat-test`), all on one host. Not yet exercised over the internet, against consumer or carrier-grade NATs, through a real CDN, or inside a real Kasm workspace.
 
 ## Deployment and testing
 
@@ -473,7 +485,8 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 
 ```bash
 make test                                             # unit and in-process integration tests
-docker compose -f docker-compose.test.yml build       # three-container mesh
+bash testdata/nat-test/run.sh                         # NAT routers, relay, hole punching, userspace (Docker)
+docker compose -f docker-compose.test.yml build       # older three-container mesh on one bridge
 bash testdata/mesh-test/run-mesh-test.sh
 ```
 

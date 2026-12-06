@@ -51,3 +51,14 @@ jobs:
         run: sudo modprobe tun || true
       - name: Test (tunnel integration, privileged)
         run: sudo -E env "PATH=$PATH" "GOCACHE=$(go env GOCACHE)" "GOMODCACHE=$(go env GOMODCACHE)" go test ./internal/tunnel/
+
+  # Real network namespaces: two nodes behind separate NAT routers, a public
+  # relay, and an unprivileged userspace node. Checks relaying, hole punching,
+  # fallback, certificate renewal through the tunnel, and userspace mode.
+  nat-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: NAT / relay / userspace scenario
+        run: bash testdata/nat-test/run.sh

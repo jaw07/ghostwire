@@ -185,6 +185,18 @@ func startDaemon(configDir string, foreground bool) error {
 	if renewThreshold <= 0 {
 		renewThreshold = 6 * time.Hour
 	}
+	// GHOSTWIRE_CERT_RENEW_THRESHOLD overrides the configured threshold. A
+	// value longer than the certificate lifetime forces a renewal at startup,
+	// which is how the renewal path is exercised in tests without waiting a
+	// day.
+	if v := os.Getenv("GHOSTWIRE_CERT_RENEW_THRESHOLD"); v != "" {
+		if d, perr := time.ParseDuration(v); perr == nil && d > 0 {
+			renewThreshold = d
+			meshConfig.CertRenewalThreshold = d
+		} else {
+			fmt.Printf("Warning: ignoring invalid GHOSTWIRE_CERT_RENEW_THRESHOLD %q\n", v)
+		}
+	}
 
 	// The admin holds the CA and renews its own certificate. Do it before the
 	// validity check below: admin certificates live 24 hours like any other.
