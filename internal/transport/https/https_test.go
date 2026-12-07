@@ -5,8 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -20,23 +18,11 @@ import (
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
-	if cfg == nil {
-		t.Fatal("DefaultConfig returned nil")
-	}
-	if cfg.Fingerprint != "auto" {
-		t.Errorf("Fingerprint = %q, want %q", cfg.Fingerprint, "auto")
-	}
 	if cfg.KnockWindow != DefaultKnockWindow {
 		t.Errorf("KnockWindow = %v, want %v", cfg.KnockWindow, DefaultKnockWindow)
 	}
 	if cfg.Timeout != DefaultTimeout {
 		t.Errorf("Timeout = %v, want %v", cfg.Timeout, DefaultTimeout)
-	}
-	if cfg.DecoyTraffic {
-		t.Error("DecoyTraffic should default to false")
-	}
-	if cfg.DecoyInterval != 5*time.Second {
-		t.Errorf("DecoyInterval = %v, want 5s", cfg.DecoyInterval)
 	}
 }
 
@@ -78,224 +64,6 @@ func TestConfigValidate_NilMeshSecret(t *testing.T) {
 	err := cfg.Validate()
 	if err != ErrInvalidMeshSecret {
 		t.Fatalf("Validate() = %v, want ErrInvalidMeshSecret", err)
-	}
-}
-
-// -----------------------------------------------------------------------
-// framing.go tests
-// -----------------------------------------------------------------------
-
-func TestNewDataFrame(t *testing.T) {
-	payload := []byte("hello world")
-	f := NewDataFrame(payload)
-	if f.Type != FrameTypeData {
-		t.Errorf("Type = 0x%02x, want 0x%02x", f.Type, FrameTypeData)
-	}
-	if !bytes.Equal(f.Payload, payload) {
-		t.Error("Payload mismatch")
-	}
-}
-
-func TestNewPingFrame(t *testing.T) {
-	f := NewPingFrame()
-	if f.Type != FrameTypePing {
-		t.Errorf("Type = 0x%02x, want 0x%02x", f.Type, FrameTypePing)
-	}
-	if f.Payload != nil {
-		t.Error("Ping payload should be nil")
-	}
-}
-
-func TestNewCloseFrame(t *testing.T) {
-	f := NewCloseFrame()
-	if f.Type != FrameTypeClose {
-		t.Errorf("Type = 0x%02x, want 0x%02x", f.Type, FrameTypeClose)
-	}
-	if f.Payload != nil {
-		t.Error("Close payload should be nil")
-	}
-}
-
-func TestFrameMarshalUnmarshalRoundTrip(t *testing.T) {
-	payloads := [][]byte{
-		[]byte("hello"),
-		make([]byte, 100),
-		make([]byte, 500),
-		make([]byte, 1024),
-	}
-	for i, payload := range payloads {
-		t.Run(fmt.Sprintf("payload_%d_len_%d", i, len(payload)), func(t *testing.T) {
-			original := NewDataFrame(payload)
-			data := original.Marshal()
-
-			reader := bytes.NewReader(data)
-			decoded, err := UnmarshalFrame(reader)
-			if err != nil {
-				t.Fatalf("UnmarshalFrame error: %v", err)
-			}
-			if decoded.Type != original.Type {
-				t.Errorf("Type = 0x%02x, want 0x%02x", decoded.Type, original.Type)
-			}
-			if !bytes.Equal(decoded.Payload, original.Payload) {
-				t.Error("Payload mismatch after round-trip")
-			}
-		})
-	}
-}
-
-func TestFramePaddingToStandardSizes(t *testing.T) {
-	// A 50-byte payload should be padded to 128 (next standard size)
-	f := NewDataFrame(make([]byte, 50))
-	data := f.Marshal()
-	expectedTotal := FrameHeaderSize + 128
-	if len(data) != expectedTotal {
-		t.Errorf("marshalled size = %d, want %d (header %d + padded 128)", len(data), expectedTotal, FrameHeaderSize)
-	}
-
-	// 200-byte payload -> 256
-	f2 := NewDataFrame(make([]byte, 200))
-	data2 := f2.Marshal()
-	if len(data2) != FrameHeaderSize+256 {
-		t.Errorf("marshalled size = %d, want %d", len(data2), FrameHeaderSize+256)
-	}
-
-	// Exact standard size should stay the same
-	f3 := NewDataFrame(make([]byte, 512))
-	data3 := f3.Marshal()
-	if len(data3) != FrameHeaderSize+512 {
-		t.Errorf("marshalled size = %d, want %d", len(data3), FrameHeaderSize+512)
-	}
-}
-
-func TestFrameLargePayload(t *testing.T) {
-	// Payload larger than all standard sizes should round to next 1KB boundary
-	payload := make([]byte, 20000)
-	rand.Read(payload)
-	f := NewDataFrame(payload)
-	data := f.Marshal()
-
-	expectedPadded := ((20000 + 1023) / 1024) * 1024 // 20480
-	if len(data) != FrameHeaderSize+expectedPadded {
-		t.Errorf("marshalled size = %d, want %d", len(data), FrameHeaderSize+expectedPadded)
-	}
-
-	// Verify round-trip
-	decoded, err := UnmarshalFrame(bytes.NewReader(data))
-	if err != nil {
-		t.Fatalf("UnmarshalFrame error: %v", err)
-	}
-	if !bytes.Equal(decoded.Payload, payload) {
-		t.Error("large payload mismatch after round-trip")
-	}
-}
-
-func TestFindNextPaddingSize(t *testing.T) {
-	tests := []struct {
-		input    int
-		expected int
-	}{
-		{0, 128},
-		{1, 128},
-		{128, 128},
-		{129, 256},
-		{256, 256},
-		{257, 512},
-		{16384, 16384},
-		{16385, 17408}, // ((16385+1023)/1024)*1024 = 17*1024
-		{20000, 20480}, // ((20000+1023)/1024)*1024 = 20*1024
-	}
-	for _, tt := range tests {
-		got := findNextPaddingSize(tt.input)
-		if got != tt.expected {
-			t.Errorf("findNextPaddingSize(%d) = %d, want %d", tt.input, got, tt.expected)
-		}
-	}
-}
-
-func TestFrameReaderWriter_Pipe(t *testing.T) {
-	pr, pw := io.Pipe()
-	defer pr.Close()
-
-	fw := NewFrameWriter(pw)
-	fr := NewFrameReader(pr)
-
-	payload := []byte("tunnel data goes here")
-
-	// Write in a goroutine so the pipe doesn't block
-	go func() {
-		defer pw.Close()
-		if err := fw.WriteData(payload); err != nil {
-			t.Errorf("WriteData error: %v", err)
-		}
-	}()
-
-	frame, err := fr.ReadFrame()
-	if err != nil {
-		t.Fatalf("ReadFrame error: %v", err)
-	}
-	if frame.Type != FrameTypeData {
-		t.Errorf("Type = 0x%02x, want Data", frame.Type)
-	}
-	if !bytes.Equal(frame.Payload, payload) {
-		t.Error("Payload mismatch through pipe")
-	}
-}
-
-func TestFrameReaderWriter_MultipleFrames(t *testing.T) {
-	pr, pw := io.Pipe()
-	defer pr.Close()
-
-	fw := NewFrameWriter(pw)
-	fr := NewFrameReader(pr)
-
-	frames := []*TunnelFrame{
-		NewDataFrame([]byte("first")),
-		NewPingFrame(),
-		NewDataFrame([]byte("second payload that is a bit longer")),
-		NewCloseFrame(),
-	}
-
-	go func() {
-		defer pw.Close()
-		for _, f := range frames {
-			if err := fw.WriteFrame(f); err != nil {
-				t.Errorf("WriteFrame error: %v", err)
-				return
-			}
-		}
-	}()
-
-	for i, expected := range frames {
-		got, err := fr.ReadFrame()
-		if err != nil {
-			t.Fatalf("ReadFrame #%d error: %v", i, err)
-		}
-		if got.Type != expected.Type {
-			t.Errorf("frame #%d Type = 0x%02x, want 0x%02x", i, got.Type, expected.Type)
-		}
-		if !bytes.Equal(got.Payload, expected.Payload) {
-			t.Errorf("frame #%d Payload mismatch", i)
-		}
-	}
-}
-
-func TestFramePaddedFlagSetWhenPadded(t *testing.T) {
-	// A 50-byte payload gets padded -> FlagPadded should be set
-	f := NewDataFrame(make([]byte, 50))
-	data := f.Marshal()
-	flags := data[1]
-	if flags&FlagPadded == 0 {
-		t.Error("FlagPadded not set for payload that requires padding")
-	}
-}
-
-func TestFramePaddedFlagClear_ExactSize(t *testing.T) {
-	// A payload exactly matching a standard size -> no padding needed
-	f := NewDataFrame(make([]byte, 128))
-	data := f.Marshal()
-	flags := data[1]
-	if flags&FlagPadded != 0 {
-		t.Error("FlagPadded should not be set when payload matches standard size exactly")
 	}
 }
 

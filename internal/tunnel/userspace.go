@@ -27,7 +27,7 @@ import (
 //   - a SOCKS5 proxy on a local address, for outbound connections;
 //   - forwards from a port on this node's mesh IP to a local service, for
 //     inbound ones;
-//   - Dial, for the daemon's own needs (certificate renewal, MAVLink links).
+//   - Dial, for the daemon's own needs (certificate renewal, port forwards).
 
 // Options adjusts how a Device is created from a mesh config.
 type Options struct {

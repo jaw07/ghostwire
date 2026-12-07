@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -63,17 +62,14 @@ type Config struct {
 	// Log level (0 = silent, 1 = error, 2 = info, 3 = debug)
 	LogLevel int
 
-	// Transport mode: "direct", "https", "hybrid"
+	// Transport mode: "udp-obfs", "direct", "https"
 	TransportMode string
 
-	// HTTPS transport config (required if TransportMode is "https" or "hybrid")
+	// HTTPS transport config (required if TransportMode is "https")
 	HTTPSConfig *BindConfig
 
 	// Obfs configures the udp-obfs transport.
 	Obfs *ObfsConfig
-
-	// QUICServerName is the TLS name the quic transport presents and asks for.
-	QUICServerName string
 
 	// Relay makes this node forward packets between peers (see relay.go).
 	Relay bool
@@ -165,21 +161,12 @@ func New(cfg *Config) (*Device, error) {
 			return nil, fmt.Errorf("create HTTPS bind: %w", err)
 		}
 		wgBind = httpsBind
-	case "hybrid":
-		hybridBind, err := NewHybridBind(cfg.HTTPSConfig, true)
-		if err != nil {
-			tunDev.Close()
-			return nil, fmt.Errorf("create hybrid bind: %w", err)
-		}
-		wgBind = hybridBind
 	case "udp-obfs":
 		if cfg.Obfs == nil || len(cfg.Obfs.Secret) == 0 {
 			tunDev.Close()
 			return nil, fmt.Errorf("the udp-obfs transport needs the mesh secret")
 		}
 		wgBind = NewObfsBind(conn.NewDefaultBind(), cfg.Obfs)
-	case "quic":
-		wgBind = NewQUICBind(cfg.QUICServerName)
 	default: // "direct" or empty
 		wgBind = conn.NewDefaultBind()
 	}
@@ -280,36 +267,21 @@ func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret [
 			LocalPublicKey: localPubKey[:],
 			Obfuscate:      meshCfg.Transport.HTTPS.Obfuscate,
 		}
-	case "hybrid":
-		cfg.TransportMode = "hybrid"
-		// Hybrid sends over direct UDP and additionally accepts HTTPS
-		// transport connections, so it needs the mesh-wide UDP port too.
-		cfg.ListenPort = meshCfg.Transport.DirectPort()
-		cfg.HTTPSConfig = &BindConfig{
-			ServerName:     meshCfg.Transport.HTTPS.ServerName,
-			HostHeader:     meshCfg.Transport.HTTPS.HostHeader,
-			MeshSecret:     meshSecret,
-			ListenAddr:     meshCfg.Transport.HTTPS.ListenAddr,
-			LocalPublicKey: localPubKey[:],
-			Obfuscate:      meshCfg.Transport.HTTPS.Obfuscate,
-		}
 	case "udp-obfs":
 		cfg.TransportMode = "udp-obfs"
 		cfg.ListenPort = meshCfg.Transport.DirectPort()
 		cfg.Obfs = &ObfsConfig{Secret: meshSecret, FEC: meshCfg.Transport.Direct.FEC}
 		cfg.MTU = 1420 - ObfsOverhead - 6 // 1380: full packets, masked, still fit a 1500-byte path
-	case "quic":
-		cfg.TransportMode = "quic"
-		cfg.QUICServerName = meshCfg.Transport.HTTPS.ServerName
-		if p, perr := strconv.Atoi(meshCfg.Transport.PeerPort()); perr == nil {
-			cfg.ListenPort = p
-		}
-		cfg.MTU = QUICMTU
 	case "direct", "":
 		cfg.TransportMode = "direct"
 		// Listen on the mesh-wide UDP port (not a random one) so peers that
 		// learn this node's address through gossip know where to send.
 		cfg.ListenPort = meshCfg.Transport.DirectPort()
+	default:
+		// Refuse rather than fall back to plain WireGuard: a mesh set up for
+		// a transport this build no longer has (quic, hybrid) must not come
+		// up unobfuscated.
+		return nil, fmt.Errorf("unsupported transport %q (supported: udp-obfs, direct, https-mimic)", meshCfg.Transport.Active)
 	}
 
 	return New(cfg)
@@ -530,9 +502,6 @@ func (d *Device) RegisterKnockPeer(pubKey []byte) {
 	if httpsBind, ok := d.wgBind.(*HTTPSBind); ok && httpsBind.transport != nil {
 		httpsBind.transport.AddPeer(pubKey)
 	}
-	if hybridBind, ok := d.wgBind.(*HybridBind); ok && hybridBind.httpsBind != nil && hybridBind.httpsBind.transport != nil {
-		hybridBind.httpsBind.transport.AddPeer(pubKey)
-	}
 }
 
 // UnregisterKnockPeer removes a peer's public key from the HTTPS transport's
@@ -541,9 +510,6 @@ func (d *Device) UnregisterKnockPeer(pubKey []byte) {
 	if httpsBind, ok := d.wgBind.(*HTTPSBind); ok && httpsBind.transport != nil {
 		httpsBind.transport.RemovePeer(pubKey)
 	}
-	if hybridBind, ok := d.wgBind.(*HybridBind); ok && hybridBind.httpsBind != nil && hybridBind.httpsBind.transport != nil {
-		hybridBind.httpsBind.transport.RemovePeer(pubKey)
-	}
 }
 
 // StartTransportListener starts the HTTPS bind's incoming connection listener.
@@ -551,9 +517,6 @@ func (d *Device) UnregisterKnockPeer(pubKey []byte) {
 func (d *Device) StartTransportListener(addr string, tlsConfig *tls.Config) error {
 	if httpsBind, ok := d.wgBind.(*HTTPSBind); ok {
 		return httpsBind.StartListener(addr, tlsConfig)
-	}
-	if hybridBind, ok := d.wgBind.(*HybridBind); ok && hybridBind.httpsBind != nil {
-		return hybridBind.httpsBind.StartListener(addr, tlsConfig)
 	}
 	// Direct bind doesn't need a listener (uses UDP)
 	return nil

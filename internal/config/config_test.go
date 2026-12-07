@@ -222,8 +222,8 @@ func TestDefaultConfig(t *testing.T) {
 		t.Errorf("Default version should be 1, got %d", config.Version)
 	}
 
-	if config.Transport.Active != "https-mimic" {
-		t.Errorf("Default transport should be https-mimic, got %s", config.Transport.Active)
+	if config.Transport.Active != "udp-obfs" {
+		t.Errorf("Default transport should be udp-obfs, got %s", config.Transport.Active)
 	}
 
 	if config.CertRenewalThreshold != 6*time.Hour {

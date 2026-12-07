@@ -15,10 +15,8 @@ func TestTransportPeerPort(t *testing.T) {
 		{"direct default", TransportConfig{Active: "direct"}, true, "51820"},
 		{"direct custom", TransportConfig{Active: "direct", Direct: DirectTransportConfig{ListenPort: 4000}}, true, "4000"},
 		{"direct ignores https listener", TransportConfig{Active: "direct", HTTPS: HTTPSTransportConfig{TransportListenAddr: ":9443"}}, true, "51820"},
-		{"hybrid uses udp port", TransportConfig{Active: "hybrid", Direct: DirectTransportConfig{ListenPort: 4000}}, true, "4000"},
 		{"empty is direct", TransportConfig{}, true, "51820"},
 		{"udp-obfs uses the udp port", TransportConfig{Active: "udp-obfs", Direct: DirectTransportConfig{ListenPort: 4000}}, true, "4000"},
-		{"quic uses the transport port, no punching", TransportConfig{Active: "quic", HTTPS: HTTPSTransportConfig{TransportListenAddr: ":9443"}}, false, "9443"},
 	}
 	for _, c := range cases {
 		if got := c.tc.UsesDirectUDP(); got != c.udp {

@@ -22,11 +22,7 @@ func transportDevice(t testing.TB, ip string, port int, mode string, mutate func
 		InterfaceName: "gw0", PrivateKey: priv,
 		MeshIP: netip.MustParseAddr(ip), MeshPrefix: netip.MustParsePrefix("10.77.0.0/24"),
 		ListenPort: port, MTU: 1380, TransportMode: mode, Userspace: true,
-		Obfs:           &ObfsConfig{Secret: bytes.Repeat([]byte{3}, 32), FEC: 4},
-		QUICServerName: "cdn.example",
-	}
-	if mode == "quic" {
-		cfg.MTU = QUICMTU
+		Obfs: &ObfsConfig{Secret: bytes.Repeat([]byte{3}, 32), FEC: 4},
 	}
 	if mutate != nil {
 		mutate(cfg)
@@ -60,7 +56,7 @@ func transportPair(t testing.TB, mode string) (a, b *Device) {
 // Each UDP-based transport, end to end: two real WireGuard devices over
 // localhost UDP, a full-MTU TCP transfer in both directions.
 func TestTransportsEndToEnd(t *testing.T) {
-	for _, mode := range []string{"udp-obfs", "quic"} {
+	for _, mode := range []string{"udp-obfs", "direct"} {
 		t.Run(mode, func(t *testing.T) {
 			a, b := transportPair(t, mode)
 			ln, err := b.MeshNet().ListenTCP(9000)
@@ -120,7 +116,6 @@ func TestObfsRejectsOutsiders(t *testing.T) {
 }
 
 func BenchmarkThroughputUserspaceObfsFEC(b *testing.B) { benchTransport(b, "udp-obfs") }
-func BenchmarkThroughputUserspaceQUIC(b *testing.B)    { benchTransport(b, "quic") }
 
 func benchTransport(b *testing.B, mode string) {
 	x, y := transportPair(b, mode)

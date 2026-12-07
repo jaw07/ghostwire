@@ -1,4 +1,4 @@
-package mavlink
+package forward
 
 import (
 	"fmt"
@@ -14,8 +14,8 @@ import (
 type LinkConfig struct {
 	Name       string `json:"name"`
 	Protocol   string `json:"protocol"`    // "tcp" or "udp"
-	ListenAddr string `json:"listen_addr"` // local addr GCS connects to
-	TargetAddr string `json:"target_addr"` // remote FC addr (mesh_ip:port)
+	ListenAddr string `json:"listen_addr"` // local address clients connect to
+	TargetAddr string `json:"target_addr"` // where the traffic is sent (host:port)
 }
 
 // LinkInfo is a snapshot of a forwarding link's state and statistics.
@@ -51,6 +51,10 @@ type link struct {
 	done chan struct{}
 	wg   sync.WaitGroup
 }
+
+// transientReadBackoff is the pause applied after a transient read/accept error
+// so a persistent error condition cannot spin a CPU core at 100%.
+const transientReadBackoff = 10 * time.Millisecond
 
 const (
 	// dialTimeout bounds how long a link waits to reach its target.
@@ -160,6 +164,9 @@ func NewForwarder() *Forwarder {
 // begins forwarding to the target address. The cfg.ListenAddr is updated to
 // reflect the actual bound address (important when port=0).
 func (f *Forwarder) CreateLink(cfg LinkConfig) error {
+	if cfg.Name == "" || len(cfg.Name) > 64 {
+		return fmt.Errorf("forwarder: name must be 1-64 characters")
+	}
 	if cfg.Protocol != "tcp" && cfg.Protocol != "udp" {
 		return fmt.Errorf("forwarder: unsupported protocol %q", cfg.Protocol)
 	}

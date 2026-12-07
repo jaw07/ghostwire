@@ -107,5 +107,4 @@ run "udp-obfs"          --transport udp-obfs
 run "udp-obfs + fec 4"  --transport udp-obfs --fec 4
 run "udp-obfs + fec 2"  --transport udp-obfs --fec 2
 run "udp-obfs + fec 1"  --transport udp-obfs --fec 1
-run "quic"              --transport quic
 run "https-mimic"       --transport https-mimic

@@ -39,9 +39,6 @@ type MeshConfig struct {
 	// Certificate renewal settings
 	CertRenewalThreshold time.Duration `yaml:"cert_renewal_threshold"`
 
-	// Operational security
-	Canary CanaryConfig `yaml:"canary,omitempty"`
-
 	// Mesh secret for knock authentication (base64-encoded)
 	MeshSecret string `yaml:"mesh_secret"`
 }
@@ -57,14 +54,11 @@ type PeerConfig struct {
 
 // TransportConfig configures the obfuscation transport
 type TransportConfig struct {
-	// Active transport type: "https-mimic", "quic", "direct"
+	// Active transport type: "udp-obfs", "direct" or "https-mimic"
 	Active string `yaml:"active"`
 
 	// HTTPS mimic transport settings
 	HTTPS HTTPSTransportConfig `yaml:"https,omitempty"`
-
-	// QUIC transport settings
-	QUIC QUICTransportConfig `yaml:"quic,omitempty"`
 
 	// Direct (no obfuscation) settings
 	Direct DirectTransportConfig `yaml:"direct,omitempty"`
@@ -114,11 +108,6 @@ type HTTPSTransportConfig struct {
 	Obfuscate bool `yaml:"obfuscate,omitempty"`
 }
 
-// QUICTransportConfig configures the QUIC transport
-type QUICTransportConfig struct {
-	Enabled bool `yaml:"enabled"`
-}
-
 // DirectTransportConfig configures direct UDP transport (no obfuscation)
 type DirectTransportConfig struct {
 	Enabled    bool `yaml:"enabled"`
@@ -146,9 +135,9 @@ const (
 // (peer-to-peer, lowest latency) rather than the HTTPS-mimic TCP transport.
 func (t TransportConfig) UsesDirectUDP() bool {
 	switch t.Active {
-	case "https-mimic", "https", "quic":
+	case "https-mimic", "https":
 		return false
-	default: // "direct", "hybrid", "" and anything the tunnel treats as direct
+	default: // "udp-obfs", "direct", "" and anything the tunnel treats as direct
 		return true
 	}
 }
@@ -162,7 +151,7 @@ func (t TransportConfig) DirectPort() int {
 }
 
 // PeerPort returns the port on which a peer's tunnel endpoint is reached for
-// the active transport: the WireGuard UDP port for direct/hybrid, otherwise
+// the active transport: the WireGuard UDP port for udp-obfs/direct, otherwise
 // the HTTPS transport listener port.
 func (t TransportConfig) PeerPort() string {
 	if t.UsesDirectUDP() {
@@ -176,31 +165,19 @@ func (t TransportConfig) PeerPort() string {
 	return strconv.Itoa(DefaultHTTPSTransportPort)
 }
 
-// CanaryConfig configures the dead man's switch feature
-type CanaryConfig struct {
-	Enabled         bool          `yaml:"enabled"`
-	CheckInInterval time.Duration `yaml:"check_in_interval"`
-	MissedThreshold int           `yaml:"missed_threshold"`
-}
-
 // DefaultConfig returns a configuration with sensible defaults
 func DefaultConfig() *MeshConfig {
 	return &MeshConfig{
 		Version:              1,
 		CertRenewalThreshold: 6 * time.Hour,
 		Transport: TransportConfig{
-			Active: "https-mimic",
+			Active: "udp-obfs",
 			HTTPS: HTTPSTransportConfig{
 				Fingerprint: "auto",
 			},
 			Direct: DirectTransportConfig{
 				Enabled: true,
 			},
-		},
-		Canary: CanaryConfig{
-			Enabled:         false,
-			CheckInInterval: 6 * time.Hour,
-			MissedThreshold: 3,
 		},
 	}
 }

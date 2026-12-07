@@ -336,7 +336,7 @@ func joinMesh(tokenStr, endpoint, nodeName, configDir string) error {
 
 // transportPortFromConfig returns the WireGuard transport port advertised in
 // the mesh transport config for the active transport (WireGuard UDP port for
-// direct/hybrid, HTTPS transport listener port otherwise).
+// udp-obfs/direct, HTTPS transport listener port otherwise).
 func transportPortFromConfig(tc config.TransportConfig) string {
 	return tc.PeerPort()
 }

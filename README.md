@@ -27,7 +27,7 @@ flowchart LR
 | Area | State |
 |---|---|
 | WireGuard tunnel (wireguard-go), kernel TUN or in-process stack | Working |
-| Transports: `direct`, `udp-obfs` (with FEC), `quic`, `https-mimic`, `hybrid` | Working; `hybrid` has no automatic fallback |
+| Transports: `udp-obfs` (with FEC), `direct`, `https-mimic` | Working |
 | Enrollment with one-time tokens, CA-pinned | Working |
 | Certificates (24 h default), renewed automatically over the mesh | Working |
 | Node removal with CA-signed revocation | Working |
@@ -35,7 +35,7 @@ flowchart LR
 | Relay through a reachable node, hole punching | Working; tested across Linux NAT routers in containers |
 | Policy engine (CEL) | Working; observe-only by default; only the built-in rules are loaded |
 | Userspace mode (no TUN, no root) | Working |
-| Port forwarder (MAVLink), chat, local web GUI | Working |
+| Port forwards (TCP/UDP), chat, local web GUI | Working |
 | Behind a CDN (Cloudflare Tunnel), domain fronting | Working through Cloudflare; fronting only within one zone |
 
 Platforms run so far:
@@ -64,6 +64,7 @@ ghostwire init --mesh-name ops --listen :8443 --fec 4      # udp-obfs by default
 
 # 2. Start it
 ghostwire up -f
+ghostwire gui passwd                # optional: a login for the web UI at http://127.0.0.1:9999/
 
 # 3. Mint a one-time enrollment token against the running daemon
 ghostwire token create --role operator --expires 1h
@@ -84,6 +85,35 @@ ghostwire panic --wipe-all --force
 
 All nodes in a mesh must run the same build. A node on a build that predates the current transport handshake can enroll but cannot connect.
 
+### A drone link
+
+Three nodes: a relay with a public IP, the drone's companion computer, and the ground station.
+
+```mermaid
+flowchart LR
+    gcs["Ground station<br/>10.100.0.2"] <-->|"direct when the NATs allow it"| drone["Drone companion computer<br/>10.100.0.3"]
+    gcs <-->|"udp-obfs"| relay["Relay (VPS, public IP)<br/>10.100.0.1"]
+    drone <-->|"udp-obfs"| relay
+```
+
+```bash
+# Relay (VPS). Open 8443/tcp for enrollment, and 51820/udp and 7947/udp for the mesh.
+ghostwire init --mesh-name ops --listen :8443 --fec 4
+ghostwire up -f          # add --advertise-ip <public IP> if the VPS has a private address behind 1:1 NAT
+ghostwire token create --role operator --name gcs
+ghostwire token create --role operator --name drone-01
+
+# Ground station and drone, each with its own token
+ghostwire join --token gw_enroll_... --endpoint <public IP>:8443 --name drone-01
+ghostwire up -f
+```
+
+The ground station then talks to the drone at its mesh IP: telemetry at `10.100.0.3:14550`, video at `rtsp://10.100.0.3:8554/...`, and any payload port the same way. Traffic is WireGuard-encrypted end to end and every packet on the wire is masked by `udp-obfs`.
+
+The two ends connect directly when their NATs allow it and go through the relay otherwise. LTE and Starlink usually sit behind carrier NAT, so expect the relay path there and place the VPS between the two sites. If the ground station has a public IP or a forwarded port, it can be the admin node itself and no VPS is needed.
+
+A flight controller on a serial port needs something on the companion computer, such as `mavlink-router`, to put its traffic on a UDP or TCP port. A device on the drone's own LAN can be offered to the mesh with a [port forward](#port-forwards).
+
 ### Transport selection
 
 The transport is chosen once, at `init`, and every node that joins inherits it.
@@ -92,16 +122,14 @@ The transport is chosen once, at `init`, and every node that joins inherits it.
 |---|---|---|---|
 | `direct` | Plain WireGuard UDP on one mesh-wide port (`--wg-port`, default 51820) | 1420 | Yes |
 | `udp-obfs` (default) | UDP. Every datagram is masked with ChaCha20 keyed from the mesh secret and padded with random bytes, so it has no WireGuard signature. | 1380 | Yes |
-| `quic` | Each WireGuard packet is one QUIC DATAGRAM frame, ALPN `h3`. Client/server. | 1150 | No, relay is used |
 | `https-mimic` | WireGuard inside a TLS 1.3 WebSocket session over TCP | 1420 | No, relay is used |
-| `hybrid` | Sends over direct UDP, also accepts `https-mimic` connections | 1420 | Yes |
 
 Which to use:
 
 | Situation | Transport |
 |---|---|
 | UDP allowed, lossy link (radio, LTE) | `udp-obfs` with `--fec`. Loss adds no delay, and FEC repairs most single losses. |
-| UDP allowed, traffic must not look like a VPN | `udp-obfs`. `quic` looks like HTTP/3 but drops video bursts and degrades badly under loss (see Measurements). |
+| UDP allowed, traffic must not look like a VPN | `udp-obfs`. |
 | UDP blocked | `https-mimic`. Under packet loss TCP retransmission stalls the tunnel (seconds of delay at 3% loss in the test), so it is unsuitable for live video on a lossy link. |
 
 KCP and other retransmission-based (ARQ) schemes were considered and not adopted. They recover loss by resending, which costs at least a round trip and blocks later packets in an ordered stream. FEC recovers without waiting.
@@ -136,7 +164,6 @@ flowchart TB
         wg["WireGuard<br/>Noise IK, per-peer sessions"]
         bind{"Transport"}
         udp["direct / udp-obfs<br/>UDP, optional FEC"]
-        quic["quic<br/>QUIC datagrams"]
         https["https-mimic<br/>TLS 1.3 + WebSocket frames"]
         gossip["Gossip<br/>membership, liveness, relay hints, revocations"]
         routes["Route monitor<br/>direct or via relay"]
@@ -145,7 +172,6 @@ flowchart TB
     end
     apps --> tun --> filter --> wg --> bind
     bind --> udp
-    bind --> quic
     bind --> https
     gossip -->|"verified peers"| wg
     gossip --> routes
@@ -291,10 +317,6 @@ The same mesh-wide UDP port as `direct`. Each datagram is masked with ChaCha20 k
 
 With `--fec N`, one XOR parity packet follows every N data packets. The receiver rebuilds one lost packet per group. Two losses in one group are not repaired. Data packets are not held back for parity, so FEC adds no latency, only 1/N bandwidth. The parity packet is sent right after its group, so a burst that takes a data packet and its parity is not repaired. FEC is configured at `init` as `transport.direct.fec`.
 
-### quic
-
-Each WireGuard packet is sent as one QUIC DATAGRAM frame (ALPN `h3`), on the UDP port of `transport.https.transport_listen_addr` (default 8444). QUIC is client/server, so peers cannot hole-punch and traffic between two NATed nodes goes through a relay. Tunnel MTU is 1150. Packets that wait more than 40 ms in the send queue are dropped instead of sent late. QUIC congestion control applies to datagrams, which throttles the tunnel under packet loss.
-
 ### https-mimic
 
 WireGuard packets are carried as WebSocket binary frames inside TLS 1.3 over TCP. To a network observer it is a TLS connection to `server_name`; inside it is a standard WebSocket upgrade followed by binary frames.
@@ -399,7 +421,7 @@ Relaying. WireGuard sends a keepalive every 5 seconds. Each node watches the dir
 - Both ends decide from their own link state. During a one-way failure one side may relay while the other does not, and packets drop until both have noticed.
 - Works over every transport.
 
-Hole punching (`direct`, `udp-obfs`, `hybrid`). A relay publishes the underlay address from which it sees each peer's WireGuard socket. A node with no direct link to a peer alternates that address with the one the peer advertises, every 30 seconds. It does not work when a NAT assigns a different port per destination (symmetric NAT); those pairs stay on the relay. It can also fail against a router that accepts unsolicited packets on its WAN side instead of dropping them, because the far node's first packet then occupies the port mapping the real flow needs. Routers with an ordinary inbound firewall are unaffected.
+Hole punching (`direct`, `udp-obfs`). A relay publishes the underlay address from which it sees each peer's WireGuard socket. A node with no direct link to a peer alternates that address with the one the peer advertises, every 30 seconds. It does not work when a NAT assigns a different port per destination (symmetric NAT); those pairs stay on the relay. It can also fail against a router that accepts unsolicited packets on its WAN side instead of dropping them, because the far node's first packet then occupies the port mapping the real flow needs. Routers with an ordinary inbound firewall are unaffected.
 
 ## Policy
 
@@ -473,29 +495,31 @@ ghostwire up -f --userspace --socks 127.0.0.1:1080 \
 
 Relaying and certificate renewal behave as in kernel mode. Anything that needs an interface does not work: `ping` to a mesh IP from the host, and applications that cannot use a SOCKS proxy or a forwarded port.
 
-## Port forwarder (MAVLink)
+## Port forwards
 
-A TCP/UDP forwarder for connecting a ground control station to a flight controller on another mesh node, managed from the GUI or its API. Nothing is configured on the flight-controller side.
+In kernel mode nothing needs forwarding: every node has a mesh IP, and any program reaches a service on another node at `mesh_ip:port`. A ground station connects to `10.100.0.2:5760` or opens `rtsp://10.100.0.2:8554/...` directly.
 
-```mermaid
-flowchart LR
-    gcs["QGroundControl"] -->|"localhost:14550"| link["Forwarder link<br/>on the GCS node"]
-    link -->|"mesh tunnel"| fc["Flight controller<br/>mesh_ip:5760 on the drone node"]
-```
+A forward copies a local TCP or UDP port to any `host:port`. It is for the cases the mesh IP does not cover:
+
+| Case | Forward |
+|---|---|
+| A node in userspace mode, where programs cannot route to mesh IPs | `ghostwire forward add telemetry --to 10.100.0.2:5760`, then connect to `127.0.0.1:5760` |
+| A device on a node's own LAN (camera, autopilot, payload) that other nodes should reach | On that node: `ghostwire forward add camera --listen 10.100.0.2:8554 --to 192.168.144.25:8554` |
+| A program that only connects to localhost | `ghostwire forward add name --to mesh_ip:port` |
 
 ```bash
-curl -X POST "http://127.0.0.1:9999/api/mavlink/links?token=..." \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"drone-1","protocol":"tcp","listen_addr":"127.0.0.1:14550","target_addr":"10.100.0.2:5760"}'
-curl "http://127.0.0.1:9999/api/mavlink/links?token=..."
-curl -X DELETE "http://127.0.0.1:9999/api/mavlink/links?token=...&name=drone-1"
+ghostwire forward add NAME --to HOST:PORT [--listen ADDR|PORT] [--udp]
+ghostwire forward list
+ghostwire forward remove NAME
 ```
 
-It forwards bytes and does not parse or validate MAVLink. The GUI's "Connect to Flight Controller" form listens on `0.0.0.0`, so anything that can reach that port on the GCS host can talk to the flight controller. The API accepts a loopback `listen_addr`. UDP links reply to whichever client sent last.
+`--listen` defaults to `127.0.0.1` and the target's port. Give an address to listen elsewhere, such as the node's mesh IP or `0.0.0.0`; anything that can reach that address can then use the forward. The web UI has the same controls under "Port forwards", and the API is `GET`, `POST` and `DELETE /api/forwards`.
+
+Forwards belong to the running daemon and are gone when it stops. Bytes are copied as they are; no protocol is parsed. A UDP forward replies to whichever client sent last. A node in userspace mode has no interface, so it cannot listen on its mesh IP with a forward; use `up --expose` for that.
 
 ## GUI and chat
 
-`ghostwire up` serves a web UI and API on `127.0.0.1:9999`. The UI provides peers, status, chat, forwarder links, and a disconnect button that shuts the daemon down.
+`ghostwire up` serves a web UI and API on `127.0.0.1:9999`. The UI provides peers, status, chat, port forwards, and a disconnect button that shuts the daemon down.
 
 The browser signs in with a username and password. Set them with `ghostwire gui passwd` (prompts; `--user NAME`), which stores a bcrypt hash in `gui-auth` in the config directory. A running daemon uses a new login at the next sign-in. A headless daemon can instead be given `GHOSTWIRE_GUI_USER` and `GHOSTWIRE_GUI_PASSWORD` in its environment. Sessions last 12 hours. Five failed attempts lock sign-in for 30 seconds. Until a login is set, nobody can sign in.
 
@@ -541,8 +565,6 @@ Per-transport latency and loss, with one node behind a NAT router connected to t
 | `udp-obfs --fec 2` | 3% | 30 ms | 51 ms | 0.8% | 0.18% | 6 |
 | `udp-obfs --fec 1` | 0% | 30 ms | 39 ms | 0% | 0% | 0 |
 | `udp-obfs --fec 1` | 3% | 30 ms | 40 ms | 0% | 0.04% | 13 |
-| `quic` | 0% | 30 ms | 40 ms | 0% | 0% | 293 |
-| `quic` | 3% | 132 ms | 234 ms | 33% | 32% | 211 |
 | `https-mimic` | 0% | 30 ms | 39 ms | 0% | 0% | 0 |
 | `https-mimic` | 3% | 5.7 s | 9.6 s | 24% | 23% | 0 |
 
@@ -550,7 +572,7 @@ Ping loss counts a loss in either direction, so it is about twice the link loss.
 
 - `udp-obfs` costs nothing measurable over `direct`.
 - FEC removes most loss without changing the median round trip. `--fec 2` cut UDP loss from 3.3% to 0.18%, and `--fec 1` to 0.04%.
-- `quic` drops packets from video bursts even on a clean link, and under loss its congestion control throttles the tunnel. It is usable for telemetry on a clean path, not for video.
+- A `quic` transport (WireGuard in QUIC DATAGRAM frames) was built and measured at a 132 ms median round trip and 32% loss on the same 3% link, because QUIC congestion control throttles datagrams. It was removed.
 - `https-mimic` at 3% loss had a median round trip of 5.7 seconds.
 
 RTSP was tested separately: an H.264 and an H.265 stream published over RTSP (RTP over UDP) through `udp-obfs --fec 2` at 3% link loss each decoded 300 of 300 frames.
@@ -578,7 +600,7 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 
 | Setting | Purpose |
 |---|---|
-| `transport.active` | `direct`, `udp-obfs`, `quic`, `https-mimic` or `hybrid` (`init --transport`) |
+| `transport.active` | `udp-obfs`, `direct` or `https-mimic` (`init --transport`) |
 | `transport.direct.listen_port` | mesh-wide WireGuard UDP port (`init --wg-port`) |
 | `transport.direct.fec` | `udp-obfs` parity interval (`init --fec`) |
 | `transport.https.server_name` | TLS SNI for `https-mimic` (`init --server-name`) |
@@ -611,10 +633,9 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 - Only IPv4 is carried.
 - `ghostwire up` runs in the foreground only. `ghostwire status` reads the config and does not query the running daemon.
 - The daemon binds fixed ports for gossip (7947/udp) and the GUI (9999/tcp), so one daemon runs per host.
-- `hybrid` has no automatic fallback between UDP and `https-mimic`.
-- `https-mimic` stalls under packet loss because of TCP retransmission. `quic` is not suitable for video.
+- A mesh uses one transport. There is no automatic fallback from UDP to `https-mimic`.
+- `https-mimic` stalls under packet loss because of TCP retransmission.
 - Not tested: consumer or carrier-grade NATs, a real Kasm workspace, WebRTC, burst loss (the loss tests use independent random loss), Windows inbound ping to a native-mode node (blocked).
-- Code present under `internal/` that the daemon does not use: post-quantum key exchange, attestation, canary, encrypted logging, secure memory, STUN-based NAT detection, and the standalone `transport/quic`, `transport/doh`, `transport/fronting` and `transport/direct` packages.
 - Tested only in containers on one host: relay, hole punching, fallback, renewal, revocation and userspace mode. `https-mimic` has also been run through Cloudflare over the internet.
 
 ## Tests and deployment
@@ -626,7 +647,7 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 | `run.sh` | Two nodes behind separate Linux NAT routers, a public relay and an unprivileged userspace node: enrollment, relay, hole punching, fallback, renewal, userspace. `TRANSPORT=https-mimic OBFUSCATE=1` runs the `https-mimic` variant. CI runs it as the `nat-test` job. |
 | `lifecycle.sh` | 90-second certificates: renewal across lifetimes, restart inside and past the grace period, removal and revocation, re-enrollment, admin restart, policy enforcement. |
 | `transports.sh` | Every transport on one netem-shaped link, with RTP video in H.264 and H.265. |
-| `mavlink.sh` | A pymavlink flight controller and ground station through the port forwarder, over UDP and TCP links, clean and with loss. |
+| `mavlink.sh` | MAVLink (pymavlink at both ends) through UDP and TCP port forwards, clean and with loss. |
 | `demo.sh` | Not a test: a live four-node mesh with the web UI published on localhost. |
 
 ```bash
