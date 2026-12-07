@@ -60,7 +60,7 @@ make test           # tests with the race detector
 
 ```bash
 # 1. On the node that will be the admin: create the mesh (CA, admin identity, encrypted config)
-ghostwire init --mesh-name ops --server-name vpn.example.com --listen :8443
+ghostwire init --mesh-name ops --listen :8443 --fec 4      # udp-obfs by default; --fec for lossy links
 
 # 2. Start it
 ghostwire up -f
@@ -91,9 +91,9 @@ The transport is chosen once, at `init`, and every node that joins inherits it.
 | `init --transport` | Wire format | Tunnel MTU | Hole punching |
 |---|---|---|---|
 | `direct` | Plain WireGuard UDP on one mesh-wide port (`--wg-port`, default 51820) | 1420 | Yes |
-| `udp-obfs` | UDP. Every datagram is masked with ChaCha20 keyed from the mesh secret and padded with random bytes, so it has no WireGuard signature. | 1380 | Yes |
+| `udp-obfs` (default) | UDP. Every datagram is masked with ChaCha20 keyed from the mesh secret and padded with random bytes, so it has no WireGuard signature. | 1380 | Yes |
 | `quic` | Each WireGuard packet is one QUIC DATAGRAM frame, ALPN `h3`. Client/server. | 1150 | No, relay is used |
-| `https-mimic` (default) | WireGuard inside a TLS 1.3 WebSocket session over TCP | 1420 | No, relay is used |
+| `https-mimic` | WireGuard inside a TLS 1.3 WebSocket session over TCP | 1420 | No, relay is used |
 | `hybrid` | Sends over direct UDP, also accepts `https-mimic` connections | 1420 | Yes |
 
 Which to use:
@@ -495,7 +495,13 @@ It forwards bytes and does not parse or validate MAVLink. The GUI's "Connect to 
 
 ## GUI and chat
 
-`ghostwire up` serves a web UI and API on `127.0.0.1:9999`, guarded by a token printed at startup. It provides peers, status, chat, forwarder links, enrollment tokens, and a disconnect button that shuts the daemon down. Chat messages go to every member over gossip. They are authenticated with the mesh secret, shown with the gossip-level sender, and not encrypted on the underlay.
+`ghostwire up` serves a web UI and API on `127.0.0.1:9999`. The UI provides peers, status, chat, forwarder links, and a disconnect button that shuts the daemon down.
+
+The browser signs in with a username and password. Set them with `ghostwire gui passwd` (prompts; `--user NAME`), which stores a bcrypt hash in `gui-auth` in the config directory. A running daemon uses a new login at the next sign-in. A headless daemon can instead be given `GHOSTWIRE_GUI_USER` and `GHOSTWIRE_GUI_PASSWORD` in its environment. Sessions last 12 hours. Five failed attempts lock sign-in for 30 seconds. Until a login is set, nobody can sign in.
+
+Programs use the API token instead: the second line of `daemon-api` in the config directory, sent as `Authorization: Bearer <token>` or `?token=`. It is regenerated at each start.
+
+`bash testdata/nat-test/demo.sh` starts a four-node mesh in Docker with the UI at `http://127.0.0.1:19999/` (login in `testdata/nat-test/demo.env`). Chat messages go to every member over gossip. They are authenticated with the mesh secret, shown with the gossip-level sender, and not encrypted on the underlay.
 
 ## Measurements
 
@@ -566,7 +572,8 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
   admin.enc     admin config, including the CA key
   config.enc    node config
   ca.crt        CA certificate
-  daemon-api    loopback API URL and token, written by `up` for `token create`
+  daemon-api    loopback API URL and token for the CLI and scripts, written by `up`
+  gui-auth      web UI username and password hash, written by `gui passwd`
 ```
 
 | Setting | Purpose |
@@ -586,6 +593,7 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 | `GHOSTWIRE_PASSPHRASE`, `GHOSTWIRE_PASSPHRASE_FILE` | non-interactive config passphrase |
 | `GHOSTWIRE_ADVERTISE_IP` | underlay address to announce (`up --advertise-ip`) |
 | `GHOSTWIRE_USERSPACE=1` | userspace mode (`up --userspace`) |
+| `GHOSTWIRE_GUI_USER`, `GHOSTWIRE_GUI_PASSWORD` | web UI login for a headless daemon (otherwise `ghostwire gui passwd`) |
 | `GHOSTWIRE_POLICY_ENFORCE=1` | drop policy-denied packets (default: observe-only) |
 | `GHOSTWIRE_GOSSIP_CERTS=0` | accept gossip membership on the mesh secret alone |
 | `GHOSTWIRE_CERT_VALIDITY` | lifetime of certificates an admin issues (default 24h) |
@@ -605,7 +613,6 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 - The daemon binds fixed ports for gossip (7947/udp) and the GUI (9999/tcp), so one daemon runs per host.
 - `hybrid` has no automatic fallback between UDP and `https-mimic`.
 - `https-mimic` stalls under packet loss because of TCP retransmission. `quic` is not suitable for video.
-- `https-mimic` is still the default transport at `init`.
 - Not tested: consumer or carrier-grade NATs, a real Kasm workspace, WebRTC, burst loss (the loss tests use independent random loss), Windows inbound ping to a native-mode node (blocked).
 - Code present under `internal/` that the daemon does not use: post-quantum key exchange, attestation, canary, encrypted logging, secure memory, STUN-based NAT detection, and the standalone `transport/quic`, `transport/doh`, `transport/fronting` and `transport/direct` packages.
 - Tested only in containers on one host: relay, hole punching, fallback, renewal, revocation and userspace mode. `https-mimic` has also been run through Cloudflare over the internet.
@@ -619,6 +626,8 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 | `run.sh` | Two nodes behind separate Linux NAT routers, a public relay and an unprivileged userspace node: enrollment, relay, hole punching, fallback, renewal, userspace. `TRANSPORT=https-mimic OBFUSCATE=1` runs the `https-mimic` variant. CI runs it as the `nat-test` job. |
 | `lifecycle.sh` | 90-second certificates: renewal across lifetimes, restart inside and past the grace period, removal and revocation, re-enrollment, admin restart, policy enforcement. |
 | `transports.sh` | Every transport on one netem-shaped link, with RTP video in H.264 and H.265. |
+| `mavlink.sh` | A pymavlink flight controller and ground station through the port forwarder, over UDP and TCP links, clean and with loss. |
+| `demo.sh` | Not a test: a live four-node mesh with the web UI published on localhost. |
 
 ```bash
 make test                                             # unit and in-process integration tests

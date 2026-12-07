@@ -29,6 +29,7 @@ type Server struct {
 	api             *API
 	wsHub           *Hub
 	authToken       string
+	auth            *auth
 	running         bool
 	onChatSend      func(text string)
 	onMAVLinkCreate func(name, protocol, listen, target string) error
@@ -43,7 +44,8 @@ type Server struct {
 // Config configures the GUI server
 type Config struct {
 	ListenAddr string // Default: "127.0.0.1:9999"
-	AuthToken  string // If empty, generated randomly
+	AuthToken  string // API token for programs; if empty, generated randomly
+	AuthFile   string // browser login file written by `ghostwire gui passwd` ("" = none)
 	AutoOpen   bool   // Open browser on start
 	DaemonAddr string // Daemon RPC address (if separate)
 }
@@ -78,6 +80,7 @@ func New(cfg *Config) (*Server, error) {
 	s := &Server{
 		config:    cfg,
 		authToken: authToken,
+		auth:      newAuth(cfg.AuthFile),
 		wsHub:     NewHub(),
 	}
 
@@ -96,6 +99,11 @@ func (s *Server) Start() error {
 
 	// Create HTTP mux
 	mux := http.NewServeMux()
+
+	// Sign-in endpoints (the only API routes reachable without auth)
+	mux.HandleFunc("/api/login", s.handleLogin)
+	mux.HandleFunc("/api/logout", s.handleLogout)
+	mux.HandleFunc("/api/session", s.handleSession)
 
 	// API routes (require auth)
 	mux.Handle("/api/", s.authMiddleware(http.HandlerFunc(s.api.ServeHTTP)))
@@ -170,9 +178,9 @@ func (s *Server) Stop(ctx context.Context) error {
 	return nil
 }
 
-// URL returns the server URL with auth token
+// URL returns the address of the web UI.
 func (s *Server) URL() string {
-	return fmt.Sprintf("http://%s/?token=%s", s.Addr(), s.authToken)
+	return fmt.Sprintf("http://%s/", s.Addr())
 }
 
 // Addr returns the actual listening address
@@ -211,14 +219,21 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// A signed-in browser
+		if s.sessionValid(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 	})
 }
 
 // handleWebSocket handles WebSocket connections
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	// Check auth via query param (constant-time)
-	if !s.tokenMatches(r.URL.Query().Get("token")) {
+	// A signed-in browser (the session cookie rides on the upgrade request;
+	// the upgrader also checks the Origin), or a program with the API token.
+	if !s.tokenMatches(r.URL.Query().Get("token")) && !s.sessionValid(r) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}

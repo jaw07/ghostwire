@@ -109,7 +109,7 @@ spec:
                 echo "no admin config — initializing mesh"
                 # --advertise: enrolling nodes dial the transport via the
                 # Cloudflare tunnel hostname on :443, not the local :8444.
-                ghostwire init --mesh-name ghostwire-mesh \
+                ghostwire init --mesh-name ghostwire-mesh --transport https-mimic \
                   --subnet 10.100.0.0/16 \
                   --server-name gwt.dronedocs.net \
                   --listen :8443 \

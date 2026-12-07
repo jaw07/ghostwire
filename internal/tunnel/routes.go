@@ -116,6 +116,17 @@ func (d *Device) SetPeerEndpoint(nodeID, addr string) error {
 // peer every five seconds.
 const PeerKeepalive = 5
 
+// SetPeerKeepalive turns on keepalives towards a peer.
+func (d *Device) SetPeerKeepalive(nodeID string) error {
+	d.peersMu.RLock()
+	peer, ok := d.peers[nodeID]
+	d.peersMu.RUnlock()
+	if !ok {
+		return fmt.Errorf("peer %s not found", nodeID)
+	}
+	return d.wgDevice.IpcSet(fmt.Sprintf("public_key=%s\npersistent_keepalive_interval=%d\n", keyToHex(peer.PublicKey[:]), PeerKeepalive))
+}
+
 // Timing of the route monitor.
 const (
 	// linkAliveWindow is how recently a direct link must have received
@@ -211,6 +222,7 @@ type linkTrack struct {
 	firstSeen  time.Time
 	rx         uint64
 	lastRx     time.Time
+	keepalive  bool     // keepalives have been turned on for this peer
 	candidates []string // endpoints to try while the direct link is down
 	next       int
 	lastRotate time.Time
@@ -284,8 +296,16 @@ func (m *RouteMonitor) Tick() {
 	peers := make([]routePeer, 0, len(stats))
 	type rotate struct{ id, addr string }
 	var rotations []rotate
+	var startKeepalive []string
 	for id, st := range stats {
 		lt := m.track(id)
+		// A peer admitted without an address (it connects to us) starts with
+		// keepalives off. Once WireGuard knows where it is, turn them on:
+		// the peer judges this link by what it receives from us.
+		if !lt.keepalive && st.Endpoint != "" {
+			lt.keepalive = true
+			startKeepalive = append(startKeepalive, id)
+		}
 		if st.RxBytes != lt.rx {
 			lt.rx, lt.lastRx = st.RxBytes, now
 		}
@@ -312,6 +332,9 @@ func (m *RouteMonitor) Tick() {
 	}
 	m.mu.Unlock()
 
+	for _, id := range startKeepalive {
+		m.dev.SetPeerKeepalive(id)
+	}
 	for _, r := range rotations {
 		m.dev.SetPeerEndpoint(r.id, r.addr)
 	}
