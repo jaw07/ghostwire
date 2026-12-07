@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -31,6 +32,7 @@ func newInitCmd() *cobra.Command {
 		transportMode     string
 		wgPort            int
 		hostHeader        string
+		obfuscate         bool
 	)
 
 	cmd := &cobra.Command{
@@ -76,6 +78,7 @@ The admin config will be saved to the output directory.`,
 			}
 
 			initHostHeader = hostHeader
+			initObfuscate = obfuscate
 			return initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr, advertiseEndpoint, transportMode, wgPort, passphrase)
 		},
 	}
@@ -89,6 +92,7 @@ The admin config will be saved to the output directory.`,
 	cmd.Flags().StringVar(&advertiseEndpoint, "advertise", "", "host:port enrolling nodes should dial for the transport (e.g. behind a tunnel/NAT)")
 	cmd.Flags().StringVar(&transportMode, "transport", "https-mimic", "mesh transport: https-mimic (obfuscated, TCP), direct (peer-to-peer WireGuard UDP, lowest latency), hybrid (direct UDP, also accepts https-mimic)")
 	cmd.Flags().StringVar(&hostHeader, "host-header", "", "HTTP Host for the https-mimic WebSocket upgrade when it differs from --server-name (domain fronting: --server-name is the front domain's SNI, --host-header the real service)")
+	cmd.Flags().BoolVar(&obfuscate, "obfuscate", false, "pad https-mimic frames to common HTTPS sizes (mesh-wide; costs bandwidth)")
 	cmd.Flags().IntVar(&wgPort, "wg-port", config.DefaultDirectPort, "mesh-wide WireGuard UDP port for the direct/hybrid transports")
 
 	return cmd
@@ -96,6 +100,9 @@ The admin config will be saved to the output directory.`,
 
 // initHostHeader carries init --host-header into the generated config.
 var initHostHeader string
+
+// initObfuscate carries init --obfuscate into the generated config.
+var initObfuscate bool
 
 func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr, advertiseEndpoint, transportMode string, wgPort int, passphrase string) error {
 	if transportMode == "" {
@@ -163,6 +170,13 @@ func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr,
 		WireGuardPubKey: adminKp.X25519PublicKey,
 		MeshIP:          adminIP,
 	}
+	// Same knob the daemon honors, so a mesh created for a test starts out
+	// with a short-lived admin certificate too.
+	if v := os.Getenv("GHOSTWIRE_CERT_VALIDITY"); v != "" {
+		if d, perr := time.ParseDuration(v); perr == nil && d > 0 {
+			certReq.Validity = d
+		}
+	}
 
 	adminCert, _, err := ca.IssueCertificate(certReq)
 	if err != nil {
@@ -208,6 +222,7 @@ func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr,
 				HTTPS: config.HTTPSTransportConfig{
 					ServerName:          serverName,
 					HostHeader:          initHostHeader,
+					Obfuscate:           initObfuscate,
 					AdvertiseEndpoint:   advertiseEndpoint,
 					Fingerprint:         "auto",
 					ListenAddr:          listenAddr,

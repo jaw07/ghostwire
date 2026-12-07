@@ -636,7 +636,11 @@ func (b *HTTPSBind) dialRaw(ctx context.Context, addr string) (net.Conn, error) 
 	// success would hand WireGuard a connection the peer is about to close.
 	if len(head) < 12 || string(head[9:12]) != "101" {
 		tlsConn.Close()
-		return nil, fmt.Errorf("knock rejected: %q", firstLine(head))
+		// The peer answered like an ordinary web server, which is what it does
+		// for anything it does not recognize. Say what that usually means.
+		return nil, fmt.Errorf("the peer did not accept this node's transport handshake (it answered %q): "+
+			"this node may not be enrolled there yet, the two may be running incompatible versions, "+
+			"their clocks may differ by more than a minute, or the mesh secrets may differ", firstLine(head))
 	}
 	if got := headerValue(head, "Sec-WebSocket-Accept"); got != https.WebSocketAccept(knock.WebSocketKey) {
 		tlsConn.Close()

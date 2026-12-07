@@ -20,6 +20,10 @@ import (
 	"github.com/ghostwire/ghostwire/internal/token"
 )
 
+// CertValidity is the lifetime of the node certificates this server issues at
+// enrollment and renewal, and of the admin's own. See GHOSTWIRE_CERT_VALIDITY.
+var CertValidity = 24 * time.Hour
+
 // maxEnrollBodyBytes caps the enrollment request body to bound memory use from
 // a malicious or buggy client.
 const maxEnrollBodyBytes = 64 * 1024
@@ -32,6 +36,7 @@ type EnrollmentServer struct {
 	meshSecret  []byte
 	saveConfig  func(*config.AdminConfig) error
 	onEnroll    func(config.PeerConfig)
+	onRemove    func(config.PeerConfig, config.Revocation)
 
 	limiter *enrollLimiter
 
@@ -129,6 +134,11 @@ type ServerConfig struct {
 	// which the node cannot reach us with until it has a tunnel if this
 	// admin is only reachable over the HTTPS transport.
 	OnEnroll func(config.PeerConfig)
+
+	// OnRemove is called after a node has been removed from the mesh, with
+	// the revocation of its certificates, so the daemon can drop it from the
+	// tunnel at once and tell the rest of the mesh.
+	OnRemove func(config.PeerConfig, config.Revocation)
 }
 
 // NewEnrollmentServer creates a new enrollment server
@@ -139,6 +149,7 @@ func NewEnrollmentServer(cfg *ServerConfig) (*EnrollmentServer, error) {
 		meshSecret:  cfg.MeshSecret,
 		saveConfig:  cfg.SaveConfig,
 		onEnroll:    cfg.OnEnroll,
+		onRemove:    cfg.OnRemove,
 		// Allow up to 10 enrollment attempts per minute from a single source IP.
 		limiter: newEnrollLimiter(10, time.Minute),
 	}
@@ -361,7 +372,7 @@ func (s *EnrollmentServer) handleEnroll(w http.ResponseWriter, r *http.Request) 
 		PublicKey:       ed25519.PublicKey(pubKeyBytes),
 		WireGuardPubKey: wgPubKey,
 		MeshIP:          meshIP,
-		Validity:        24 * time.Hour,
+		Validity:        CertValidity,
 	}
 
 	cert, _, err := s.ca.IssueCertificate(certReq)
@@ -456,6 +467,97 @@ func validNodeName(name string) bool {
 	return true
 }
 
+// Peers returns the nodes enrolled in the mesh.
+func (s *EnrollmentServer) Peers() []config.PeerConfig {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	return append([]config.PeerConfig(nil), s.adminConfig.Peers...)
+}
+
+// IsMember reports whether a node is currently enrolled under the given
+// WireGuard key (base64).
+func (s *EnrollmentServer) IsMember(nodeID, wgKey string) bool {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	for _, p := range s.adminConfig.Peers {
+		if p.NodeID == nodeID && p.PublicKey == wgKey {
+			return true
+		}
+	}
+	return false
+}
+
+// Revocations returns the current revocations, dropping any old enough that
+// the certificates they cover can no longer be accepted anywhere.
+func (s *EnrollmentServer) Revocations() []config.Revocation {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	cutoff := time.Now().Add(-(CertValidity + pki.ExpiryGrace + time.Hour)).Unix()
+	kept := s.adminConfig.Revocations[:0:0]
+	for _, r := range s.adminConfig.Revocations {
+		if r.Before >= cutoff {
+			kept = append(kept, r)
+		}
+	}
+	s.adminConfig.Revocations = kept
+	return append([]config.Revocation(nil), kept...)
+}
+
+// RemovePeer removes a node from the mesh: it is deleted from the peer list,
+// its mesh IP is released, and its certificates are revoked. From then on the
+// node cannot renew, this admin stops accepting it, and every node that hears
+// the revocation (the admin gossips it) drops it too.
+func (s *EnrollmentServer) RemovePeer(nodeID string) error {
+	s.configMu.Lock()
+	idx := -1
+	for i := range s.adminConfig.Peers {
+		if s.adminConfig.Peers[i].NodeID == nodeID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.configMu.Unlock()
+		return fmt.Errorf("no enrolled node named %q", nodeID)
+	}
+	removed := s.adminConfig.Peers[idx]
+	prevPeers := append([]config.PeerConfig(nil), s.adminConfig.Peers...)
+	prevIP, hadIP := s.adminConfig.IPAllocator.Allocated[nodeID]
+
+	s.adminConfig.Peers = append(s.adminConfig.Peers[:idx:idx], s.adminConfig.Peers[idx+1:]...)
+	delete(s.adminConfig.IPAllocator.Allocated, nodeID)
+
+	before := time.Now().Unix()
+	rev := config.Revocation{
+		NodeID:    nodeID,
+		Before:    before,
+		Signature: base64.StdEncoding.EncodeToString(pki.SignRevocation(s.ca.RootKey(), s.ca.MeshID, nodeID, before)),
+	}
+	prevRevs := append([]config.Revocation(nil), s.adminConfig.Revocations...)
+	s.adminConfig.Revocations = append(s.adminConfig.Revocations, rev)
+
+	var saveErr error
+	if s.saveConfig != nil {
+		saveErr = s.saveConfig(s.adminConfig)
+	}
+	if saveErr != nil {
+		s.adminConfig.Peers = prevPeers
+		s.adminConfig.Revocations = prevRevs
+		if hadIP {
+			s.adminConfig.IPAllocator.Allocated[nodeID] = prevIP
+		}
+	}
+	s.configMu.Unlock()
+
+	if saveErr != nil {
+		return fmt.Errorf("persist removal: %w", saveErr)
+	}
+	if s.onRemove != nil {
+		s.onRemove(removed, rev)
+	}
+	return nil
+}
+
 // ReissueAdminCert gives the admin node a fresh certificate when its current
 // one is missing, expired, or within threshold of expiring. The admin holds
 // the CA, so it renews itself; nothing else does, and without this an admin
@@ -493,6 +595,7 @@ func ReissueAdminCert(ca *pki.CertificateAuthority, adminConfig *config.AdminCon
 		PublicKey:       pub,
 		WireGuardPubKey: ext.WireGuardPubKey,
 		MeshIP:          meshIP,
+		Validity:        CertValidity,
 	})
 	if err != nil {
 		return false, fmt.Errorf("reissue admin certificate: %w", err)
@@ -638,7 +741,7 @@ func (s *EnrollmentServer) handleRenew(w http.ResponseWriter, r *http.Request) {
 		PublicKey:       pub,
 		WireGuardPubKey: peer.WireGuardPubKey,
 		MeshIP:          meshIP,
-		Validity:        24 * time.Hour,
+		Validity:        CertValidity,
 	})
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "cert_issue_failed", err.Error())
@@ -733,9 +836,21 @@ func (s *EnrollmentServer) allocateIP(nodeID string) (string, error) {
 	}
 	candidate = append(net.IP(nil), candidate...) // work on a copy
 
-	// Scan forward for the next free, in-subnet, non-reserved address.
+	// Scan forward for the next free, in-subnet, non-reserved address. On
+	// reaching the end of the subnet, wrap to its start once: addresses
+	// released by removed nodes sit behind NextIP and would otherwise never
+	// be handed out again.
+	wrapped := false
+	start := append(net.IP(nil), candidate...)
 	for {
 		if !subnet.Contains(candidate) {
+			if wrapped {
+				return "", fmt.Errorf("IP pool exhausted for subnet %s", subnet.String())
+			}
+			wrapped = true
+			candidate = append(net.IP(nil), subnet.IP.Mask(subnet.Mask).To4()...)
+		}
+		if wrapped && candidate.Equal(start) {
 			return "", fmt.Errorf("IP pool exhausted for subnet %s", subnet.String())
 		}
 		ipStr := candidate.String()

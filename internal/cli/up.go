@@ -104,6 +104,19 @@ to run in the foreground (useful for systemd or containers).`,
 	return cmd
 }
 
+// renewCheckInterval is how often to look at a certificate's remaining life:
+// a quarter of the renewal threshold, between five seconds and an hour.
+func renewCheckInterval(threshold time.Duration) time.Duration {
+	d := threshold / 4
+	if d > time.Hour {
+		d = time.Hour
+	}
+	if d < 5*time.Second {
+		d = 5 * time.Second
+	}
+	return d
+}
+
 // userspaceOptions carries the --userspace flags into startDaemon.
 type userspaceOptions struct {
 	enabled bool
@@ -125,6 +138,25 @@ func startDaemon(configDir string, foreground bool) error {
 			return fmt.Errorf("get home dir: %w", err)
 		}
 		configDir = filepath.Join(home, ".config", "gw")
+	}
+
+	// Certificate lifetime (what an admin issues) and how long past expiry a
+	// certificate is still honored. The defaults are 24 hours and 7 days;
+	// shortening them tightens how quickly a lapsed node is locked out, and
+	// is how the lifecycle is exercised in tests.
+	if v := os.Getenv("GHOSTWIRE_CERT_VALIDITY"); v != "" {
+		if d, perr := time.ParseDuration(v); perr == nil && d > 0 {
+			api.CertValidity = d
+		} else {
+			fmt.Printf("Warning: ignoring invalid GHOSTWIRE_CERT_VALIDITY %q\n", v)
+		}
+	}
+	if v := os.Getenv("GHOSTWIRE_CERT_GRACE"); v != "" {
+		if d, perr := time.ParseDuration(v); perr == nil && d >= 0 {
+			pki.ExpiryGrace = d
+		} else {
+			fmt.Printf("Warning: ignoring invalid GHOSTWIRE_CERT_GRACE %q\n", v)
+		}
 	}
 
 	loader := config.NewLoader(configDir)
@@ -418,6 +450,10 @@ func startDaemon(configDir string, foreground bool) error {
 	// GHOSTWIRE_GOSSIP_CERTS=0 turns it off (only for a mesh that still has
 	// nodes on a build that does not send certificates).
 	var verifyMember func(*gossip.Member) (time.Time, error)
+	var revocations *revocationStore
+	// On the admin, set once the enrollment server exists: only nodes still
+	// on its peer list are members, whatever certificate they hold.
+	var adminIsMember func(nodeID, wgKey string) bool
 	verifier, caCert, verr := meshVerifier(meshConfig)
 	selfMember.Certificate = certForGossip(meshConfig.NodeCertificate)
 	switch {
@@ -426,7 +462,15 @@ func startDaemon(configDir string, foreground bool) error {
 	case verr != nil || selfMember.Certificate == "":
 		fmt.Printf("  Warning: gossip membership is not certificate-bound: %v\n", verr)
 	default:
-		verifyMember = memberVerifier(verifier)
+		revocations = newRevocationStore(caCert.PublicKey.(ed25519.PublicKey), verifier.MeshID())
+		if isAdmin {
+			for _, r := range adminConfig.Revocations {
+				revocations.add(r)
+			}
+		}
+		verifyMember = memberVerifier(verifier, revocations, func(nodeID, wgKey string) bool {
+			return adminIsMember == nil || adminIsMember(nodeID, wgKey)
+		})
 		fmt.Println("  Gossip membership: certificate-bound")
 	}
 
@@ -564,6 +608,10 @@ func startDaemon(configDir string, foreground bool) error {
 		}
 	}
 
+	// dropPeer removes a node from everything local. It is assigned below,
+	// once the policy enforcer exists.
+	var dropPeer func(nodeID string)
+
 	gossipService.SetCustomHandler(func(msgType gossip.MessageType, from string, payload []byte) {
 		if msgType == gossip.MsgEndpoints {
 			// A relay telling us where it sees each peer. Those are candidate
@@ -585,6 +633,21 @@ func startDaemon(configDir string, foreground bool) error {
 				if _, err := netip.ParseAddrPort(addr); err == nil {
 					routeMonitor.AddCandidate(nodeID, addr)
 				}
+			}
+			return
+		}
+		if msgType == gossip.MsgRevocations {
+			// CA-signed, so it does not matter who relayed it.
+			var revs []config.Revocation
+			if revocations == nil || dropPeer == nil || json.Unmarshal(payload, &revs) != nil || len(revs) > 4096 {
+				return
+			}
+			for _, r := range revs {
+				if r.NodeID == meshConfig.NodeID || !revocations.add(r) {
+					continue
+				}
+				dropPeer(r.NodeID)
+				fmt.Printf("  Node removed from the mesh by the admin: %s\n", r.NodeID)
 			}
 			return
 		}
@@ -665,6 +728,19 @@ func startDaemon(configDir string, foreground bool) error {
 		fmt.Printf("  DENIED: %s -> %s:%d (%s)\n",
 			req.SourceNodeID, req.DestNodeID, req.DestPort, dec.Reason)
 	})
+
+	// Remove a node from everything local: gossip, the tunnel, the transport's
+	// knock list and policy.
+	dropPeer = func(nodeID string) {
+		gossipService.Members().Remove(nodeID)
+		if p, ok := dev.GetPeer(nodeID); ok {
+			dev.UnregisterKnockPeer(p.PublicKey[:])
+			dev.RemovePeer(nodeID)
+		}
+		enforcer.RemovePeer(nodeID)
+		routeTable.UpdateFromGossip(gossipService.Members())
+		updateGUIPeers()
+	}
 
 	// Register peers known from config with the enforcer.
 	for _, peerCfg := range meshConfig.Peers {
@@ -816,7 +892,13 @@ func startDaemon(configDir string, foreground bool) error {
 					pkcsKey, _ := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
 					if edKey, ok := pkcsKey.(ed25519.PrivateKey); ok {
 						renewalCfg := pki.DefaultRenewalConfig()
-						renewalCfg.RenewalThreshold = meshConfig.CertRenewalThreshold
+						renewalCfg.RenewalThreshold = renewThreshold
+						// Check often enough to act inside the threshold: a
+						// quarter of it, at most hourly.
+						renewalCfg.CheckInterval = renewCheckInterval(renewThreshold)
+						if renewalCfg.RetryBackoff > renewalCfg.CheckInterval {
+							renewalCfg.RetryBackoff = renewalCfg.CheckInterval
+						}
 						// Renewal goes to the admin's enrollment server through
 						// the tunnel, over TLS pinned to the mesh CA.
 						renewalCfg.AdminEndpoint = adminRenewalURL(meshConfig)
@@ -909,6 +991,10 @@ func startDaemon(configDir string, foreground bool) error {
 		fmt.Printf("  Joined gossip with %d peers\n", len(gossipPeers))
 	}
 
+	// On the admin, set once the enrollment server exists: gossips its
+	// revocations so every node, including ones that were offline, hears them.
+	var publishRevocations func()
+
 	// Run path selection, and on a relay publish observed peer addresses.
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
@@ -922,6 +1008,9 @@ func startDaemon(configDir string, foreground bool) error {
 			}
 			routeMonitor.Tick()
 			tick++
+			if publishRevocations != nil && tick%2 == 0 {
+				publishRevocations()
+			}
 			if selfIsRelay && directUDP && tick%2 == 0 {
 				if observed := routeMonitor.ObservedEndpoints(); len(observed) > 0 {
 					if data, err := json.Marshal(observed); err == nil {
@@ -992,6 +1081,16 @@ func startDaemon(configDir string, foreground bool) error {
 			// gossip would deadlock when the node can only reach this admin
 			// through the HTTPS transport (behind a CDN): no tunnel without
 			// being a known peer, and no gossip without a tunnel.
+			OnRemove: func(p config.PeerConfig, rev config.Revocation) {
+				if revocations != nil {
+					revocations.add(rev)
+				}
+				dropPeer(p.NodeID)
+				if publishRevocations != nil {
+					publishRevocations()
+				}
+				fmt.Printf("  Node removed: %s (%s)\n", p.NodeID, p.MeshIP)
+			},
 			OnEnroll: func(p config.PeerConfig) {
 				keyBytes, kerr := base64.StdEncoding.DecodeString(p.PublicKey)
 				if kerr != nil || len(keyBytes) != 32 {
@@ -1028,6 +1127,17 @@ func startDaemon(configDir string, foreground bool) error {
 			}
 		}()
 
+		adminIsMember = enrollServer.IsMember
+		publishRevocations = func() {
+			revs := enrollServer.Revocations()
+			if len(revs) == 0 {
+				return
+			}
+			if data, merr := json.Marshal(revs); merr == nil {
+				gossipService.BroadcastPayload(gossip.MsgRevocations, data)
+			}
+		}
+
 		// In userspace mode the host listener is not on the mesh address, so
 		// serve the API (enrollment, and renewal for nodes) there as well.
 		if meshNet != nil {
@@ -1044,7 +1154,7 @@ func startDaemon(configDir string, foreground bool) error {
 
 		// Keep the admin's own certificate fresh while the daemon runs.
 		go func() {
-			ticker := time.NewTicker(time.Hour)
+			ticker := time.NewTicker(renewCheckInterval(renewThreshold))
 			defer ticker.Stop()
 			for {
 				select {
@@ -1091,6 +1201,16 @@ func startDaemon(configDir string, foreground bool) error {
 			guiServer.SetEnrollHandler(func(roles []string, expires time.Duration, maxUses int, name string) (string, error) {
 				return enrollServer.CreateToken(roles, expires, maxUses, name)
 			})
+			guiServer.SetPeerAdminHandlers(
+				func() []gui.EnrolledPeer {
+					var out []gui.EnrolledPeer
+					for _, p := range enrollServer.Peers() {
+						out = append(out, gui.EnrolledPeer{NodeID: p.NodeID, MeshIP: p.MeshIP, Roles: p.Roles})
+					}
+					return out
+				},
+				enrollServer.RemovePeer,
+			)
 			// Persist the loopback API endpoint + token so `ghostwire token
 			// create` (and `kubectl exec`) can reach the daemon without the
 			// config passphrase.

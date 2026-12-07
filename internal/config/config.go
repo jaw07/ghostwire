@@ -213,6 +213,17 @@ type AdminConfig struct {
 
 	// Active enrollment tokens
 	EnrollmentTokens []StoredToken `yaml:"enrollment_tokens,omitempty"`
+
+	// Revocations of removed nodes' certificates, signed by the CA.
+	Revocations []Revocation `yaml:"revocations,omitempty"`
+}
+
+// Revocation voids every certificate issued to NodeID at or before Before
+// (Unix seconds). Signature is the mesh CA's, base64.
+type Revocation struct {
+	NodeID    string `yaml:"node_id" json:"node_id"`
+	Before    int64  `yaml:"before" json:"before"`
+	Signature string `yaml:"signature" json:"signature"`
 }
 
 // IPAllocatorState tracks IP address allocation within the mesh
