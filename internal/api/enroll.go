@@ -939,7 +939,7 @@ func (s *EnrollmentServer) getAdminEndpoints() []string {
 	if s.adminConfig.Transport.HTTPS.AdvertiseEndpoint != "" {
 		return []string{s.adminConfig.Transport.HTTPS.AdvertiseEndpoint}
 	}
-	// Direct/hybrid: peers reach the admin on the mesh-wide WireGuard UDP
+	// udp-obfs/direct: peers reach the admin on the mesh-wide WireGuard UDP
 	// port. The host is left empty; the joining node fills in the address it
 	// enrolled through.
 	if s.adminConfig.Transport.UsesDirectUDP() {

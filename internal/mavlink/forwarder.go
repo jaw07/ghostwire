@@ -52,6 +52,10 @@ type link struct {
 	wg   sync.WaitGroup
 }
 
+// transientReadBackoff is the pause applied after a transient read/accept error
+// so a persistent error condition cannot spin a CPU core at 100%.
+const transientReadBackoff = 10 * time.Millisecond
+
 const (
 	// dialTimeout bounds how long a link waits to reach its target.
 	dialTimeout = 10 * time.Second

@@ -38,7 +38,6 @@ import (
 	"github.com/ghostwire/ghostwire/internal/mavlink"
 	"github.com/ghostwire/ghostwire/internal/pki"
 	"github.com/ghostwire/ghostwire/internal/policy"
-	"github.com/ghostwire/ghostwire/internal/routing"
 	"github.com/ghostwire/ghostwire/internal/tunnel"
 )
 
@@ -370,7 +369,7 @@ func startDaemon(configDir string, foreground bool) error {
 
 	// Start HTTPS transport listener for incoming tunnel connections.
 	// Uses a separate port from the enrollment server to avoid conflicts.
-	if meshConfig.Transport.Active == "https-mimic" || meshConfig.Transport.Active == "https" || meshConfig.Transport.Active == "hybrid" {
+	if meshConfig.Transport.Active == "https-mimic" || meshConfig.Transport.Active == "https" {
 		transportListenAddr := meshConfig.Transport.HTTPS.TransportListenAddr
 		if transportListenAddr == "" {
 			// Default: enrollment server port + 1, or :8444
@@ -559,14 +558,6 @@ func startDaemon(configDir string, foreground bool) error {
 		guiServer.SetPeers(guiPeers)
 	}
 
-	// Initialize routing table
-	routeTable := routing.NewTable(meshConfig.NodeID, meshIP)
-	routeTable.SetOnChange(func(nodeID string, routes []*routing.Route) {
-		if len(routes) > 0 {
-			fmt.Printf("  Route update: %s via %s\n", nodeID, routes[0].Type)
-		}
-	})
-
 	// Initialize chat service
 	chatService := chat.New(meshConfig.NodeID, 200)
 	chatService.OnSend = func(msg chat.ChatMessage) {
@@ -708,7 +699,7 @@ func startDaemon(configDir string, foreground bool) error {
 
 	// Transport port used when rewriting gossip-advertised endpoints (which
 	// carry the gossip port) into WireGuard tunnel endpoints: the mesh-wide
-	// WireGuard UDP port for direct/hybrid, the HTTPS transport listener port
+	// WireGuard UDP port for udp-obfs/direct, the HTTPS transport listener port
 	// otherwise.
 	transportPort := meshConfig.Transport.PeerPort()
 
@@ -739,7 +730,6 @@ func startDaemon(configDir string, foreground bool) error {
 			dev.RemovePeer(nodeID)
 		}
 		enforcer.RemovePeer(nodeID)
-		routeTable.UpdateFromGossip(gossipService.Members())
 		updateGUIPeers()
 	}
 
@@ -758,7 +748,6 @@ func startDaemon(configDir string, foreground bool) error {
 	gossipService.Members().SetCallbacks(
 		func(m *gossip.Member) {
 			fmt.Printf("  Peer joined: %s (%s)\n", m.NodeID, m.MeshIP)
-			routeTable.UpdateFromGossip(gossipService.Members())
 			updateGUIPeers()
 			// Register the peer with the policy enforcer so its role/IP are known
 			// when evaluating data-path packets.
@@ -822,11 +811,9 @@ func startDaemon(configDir string, foreground bool) error {
 		},
 		func(m *gossip.Member) {
 			fmt.Printf("  Peer left: %s\n", m.NodeID)
-			routeTable.UpdateFromGossip(gossipService.Members())
 			updateGUIPeers()
 		},
 		func(m *gossip.Member) {
-			routeTable.UpdateFromGossip(gossipService.Members())
 			updateGUIPeers()
 
 			// A node that re-enrolled comes back with a new WireGuard key
