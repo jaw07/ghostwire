@@ -64,6 +64,7 @@ ghostwire init --mesh-name ops --listen :8443 --fec 4      # udp-obfs by default
 
 # 2. Start it
 ghostwire up -f
+ghostwire gui passwd                # optional: a login for the web UI at http://127.0.0.1:9999/
 
 # 3. Mint a one-time enrollment token against the running daemon
 ghostwire token create --role operator --expires 1h
@@ -83,6 +84,35 @@ ghostwire panic --wipe-all --force
 `init`, `up`, `join`, `enroll`, `status` and `token` read the config passphrase from `GHOSTWIRE_PASSPHRASE` or `GHOSTWIRE_PASSPHRASE_FILE` before prompting, so they run without a TTY.
 
 All nodes in a mesh must run the same build. A node on a build that predates the current transport handshake can enroll but cannot connect.
+
+### A drone link
+
+Three nodes: a relay with a public IP, the drone's companion computer, and the ground station.
+
+```mermaid
+flowchart LR
+    gcs["Ground station<br/>10.100.0.2"] <-->|"direct when the NATs allow it"| drone["Drone companion computer<br/>10.100.0.3"]
+    gcs <-->|"udp-obfs"| relay["Relay (VPS, public IP)<br/>10.100.0.1"]
+    drone <-->|"udp-obfs"| relay
+```
+
+```bash
+# Relay (VPS). Open 8443/tcp for enrollment, and 51820/udp and 7947/udp for the mesh.
+ghostwire init --mesh-name ops --listen :8443 --fec 4
+ghostwire up -f          # add --advertise-ip <public IP> if the VPS has a private address behind 1:1 NAT
+ghostwire token create --role operator --name gcs
+ghostwire token create --role operator --name drone-01
+
+# Ground station and drone, each with its own token
+ghostwire join --token gw_enroll_... --endpoint <public IP>:8443 --name drone-01
+ghostwire up -f
+```
+
+The ground station then talks to the drone at its mesh IP: telemetry at `10.100.0.3:14550`, video at `rtsp://10.100.0.3:8554/...`, and any payload port the same way. Traffic is WireGuard-encrypted end to end and every packet on the wire is masked by `udp-obfs`.
+
+The two ends connect directly when their NATs allow it and go through the relay otherwise. LTE and Starlink usually sit behind carrier NAT, so expect the relay path there and place the VPS between the two sites. If the ground station has a public IP or a forwarded port, it can be the admin node itself and no VPS is needed.
+
+A flight controller on a serial port needs something on the companion computer, such as `mavlink-router`, to put its traffic on a UDP or TCP port. A device on the drone's own LAN can be offered to the mesh with a [port forward](#port-forwards).
 
 ### Transport selection
 
