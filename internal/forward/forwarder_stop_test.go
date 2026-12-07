@@ -1,4 +1,4 @@
-package mavlink
+package forward
 
 import (
 	"net"

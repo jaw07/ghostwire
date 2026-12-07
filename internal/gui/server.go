@@ -32,8 +32,9 @@ type Server struct {
 	auth            *auth
 	running         bool
 	onChatSend      func(text string)
-	onMAVLinkCreate func(name, protocol, listen, target string) error
-	onMAVLinkDelete func(name string) error
+	onForwardCreate func(name, protocol, listen, target string) error
+	onForwardDelete func(name string) error
+	onForwardList   func() []map[string]interface{}
 	onCreateToken   func(roles []string, expires time.Duration, maxUses int, name string) (string, error)
 	onListEnrolled  func() []EnrolledPeer
 	onRemovePeer    func(name string) error
@@ -268,20 +269,22 @@ func (s *Server) openBrowser() {
 	cmd.Start()
 }
 
-// SetMAVLinkHandlers sets the callbacks for MAVLink link create and delete
-func (s *Server) SetMAVLinkHandlers(onCreate func(name, protocol, listen, target string) error, onDelete func(name string) error) {
+// SetForwardHandlers sets the callbacks for creating and deleting port forwards
+// and for listing them.
+func (s *Server) SetForwardHandlers(onCreate func(name, protocol, listen, target string) error, onDelete func(name string) error, list func() []map[string]interface{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.onMAVLinkCreate = onCreate
-	s.onMAVLinkDelete = onDelete
+	s.onForwardCreate = onCreate
+	s.onForwardDelete = onDelete
+	s.onForwardList = list
 }
 
-// BroadcastMAVLinkLinks updates stored links and broadcasts to all clients
-func (s *Server) BroadcastMAVLinkLinks(links interface{}) {
+// BroadcastForwards updates stored links and broadcasts to all clients
+func (s *Server) BroadcastForwards(links interface{}) {
 	if typedLinks, ok := links.([]map[string]interface{}); ok {
-		s.api.SetMAVLinkLinks(typedLinks)
+		s.api.SetForwards(typedLinks)
 	}
-	s.Broadcast("mavlink_links", links)
+	s.Broadcast("forwards", links)
 }
 
 // SetEnrollHandler sets the callback invoked to create an enrollment token via

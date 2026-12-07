@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +25,11 @@ func newPeerCmd() *cobra.Command {
 }
 
 func daemonAPI(configDir, method, path string) (*http.Response, error) {
+	return daemonAPIBody(configDir, method, path, nil)
+}
+
+// daemonAPIBody calls the running daemon's local API, with an optional JSON body.
+func daemonAPIBody(configDir, method, path string, body []byte) (*http.Response, error) {
 	if configDir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -32,11 +39,18 @@ func daemonAPI(configDir, method, path string) (*http.Response, error) {
 	}
 	baseURL, authToken, err := readDaemonAPI(configDir)
 	if err != nil {
-		return nil, fmt.Errorf("read daemon API info (is 'ghostwire up' running on the admin node?): %w", err)
+		return nil, fmt.Errorf("read daemon API info (is 'ghostwire up' running on this node?): %w", err)
 	}
-	req, err := http.NewRequest(method, baseURL+path, nil)
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, baseURL+path, reader)
 	if err != nil {
 		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	return (&http.Client{Timeout: 15 * time.Second}).Do(req)

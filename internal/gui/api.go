@@ -17,12 +17,12 @@ type ChatMsg struct {
 
 // API handles REST API requests
 type API struct {
-	server       *Server
-	mu           sync.RWMutex
-	status       *Status
-	peers        []*Peer
-	chatMsgs     []ChatMsg
-	mavlinkLinks []map[string]interface{}
+	server   *Server
+	mu       sync.RWMutex
+	status   *Status
+	peers    []*Peer
+	chatMsgs []ChatMsg
+	forwards []map[string]interface{}
 }
 
 // Status represents the mesh status
@@ -55,11 +55,11 @@ type Peer struct {
 // NewAPI creates a new API handler
 func NewAPI(server *Server) *API {
 	return &API{
-		server:       server,
-		status:       &Status{},
-		peers:        make([]*Peer, 0),
-		chatMsgs:     make([]ChatMsg, 0),
-		mavlinkLinks: make([]map[string]interface{}, 0),
+		server:   server,
+		status:   &Status{},
+		peers:    make([]*Peer, 0),
+		chatMsgs: make([]ChatMsg, 0),
+		forwards: make([]map[string]interface{}, 0),
 	}
 }
 
@@ -83,12 +83,12 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.handleGetChat(w, r)
 	case path == "/chat" && r.Method == "POST":
 		a.handlePostChat(w, r)
-	case path == "/mavlink/links" && r.Method == "GET":
-		a.handleGetMAVLinkLinks(w, r)
-	case path == "/mavlink/links" && r.Method == "POST":
-		a.handleCreateMAVLinkLink(w, r)
-	case path == "/mavlink/links" && r.Method == "DELETE":
-		a.handleDeleteMAVLinkLink(w, r)
+	case path == "/forwards" && r.Method == "GET":
+		a.handleGetForwards(w, r)
+	case path == "/forwards" && r.Method == "POST":
+		a.handleCreateForward(w, r)
+	case path == "/forwards" && r.Method == "DELETE":
+		a.handleDeleteForward(w, r)
 	case path == "/enroll/token" && r.Method == "POST":
 		a.handleCreateEnrollToken(w, r)
 	case path == "/enroll/peers" && r.Method == "GET":
@@ -255,17 +255,21 @@ func (a *API) SetPeers(peers []*Peer) {
 	a.peers = peers
 }
 
-// handleGetMAVLinkLinks returns the list of MAVLink links
-func (a *API) handleGetMAVLinkLinks(w http.ResponseWriter, r *http.Request) {
+// handleGetForwards returns the list of port forwards
+func (a *API) handleGetForwards(w http.ResponseWriter, r *http.Request) {
+	if a.server != nil && a.server.onForwardList != nil {
+		a.writeJSON(w, a.server.onForwardList())
+		return
+	}
 	a.mu.RLock()
-	links := a.mavlinkLinks
+	links := a.forwards
 	a.mu.RUnlock()
 
 	a.writeJSON(w, links)
 }
 
-// handleCreateMAVLinkLink creates a new MAVLink link
-func (a *API) handleCreateMAVLinkLink(w http.ResponseWriter, r *http.Request) {
+// handleCreateForward creates a port forward
+func (a *API) handleCreateForward(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name       string `json:"name"`
 		Protocol   string `json:"protocol"`
@@ -277,9 +281,9 @@ func (a *API) handleCreateMAVLinkLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if a.server != nil && a.server.onMAVLinkCreate != nil {
-		if err := a.server.onMAVLinkCreate(req.Name, req.Protocol, req.ListenAddr, req.TargetAddr); err != nil {
-			a.writeError(w, http.StatusInternalServerError, err.Error())
+	if a.server != nil && a.server.onForwardCreate != nil {
+		if err := a.server.onForwardCreate(req.Name, req.Protocol, req.ListenAddr, req.TargetAddr); err != nil {
+			a.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
@@ -287,16 +291,16 @@ func (a *API) handleCreateMAVLinkLink(w http.ResponseWriter, r *http.Request) {
 	a.writeJSON(w, map[string]string{"status": "created"})
 }
 
-// handleDeleteMAVLinkLink removes a MAVLink link by name
-func (a *API) handleDeleteMAVLinkLink(w http.ResponseWriter, r *http.Request) {
+// handleDeleteForward removes a port forward by name
+func (a *API) handleDeleteForward(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
 	if name == "" {
 		a.writeError(w, http.StatusBadRequest, "Missing name parameter")
 		return
 	}
 
-	if a.server != nil && a.server.onMAVLinkDelete != nil {
-		if err := a.server.onMAVLinkDelete(name); err != nil {
+	if a.server != nil && a.server.onForwardDelete != nil {
+		if err := a.server.onForwardDelete(name); err != nil {
 			a.writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -305,11 +309,11 @@ func (a *API) handleDeleteMAVLinkLink(w http.ResponseWriter, r *http.Request) {
 	a.writeJSON(w, map[string]string{"status": "removed"})
 }
 
-// SetMAVLinkLinks updates the stored MAVLink links
-func (a *API) SetMAVLinkLinks(links []map[string]interface{}) {
+// SetForwards updates the stored port forwards
+func (a *API) SetForwards(links []map[string]interface{}) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.mavlinkLinks = links
+	a.forwards = links
 }
 
 // handleCreateEnrollToken creates a new enrollment token via the running

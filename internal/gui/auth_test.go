@@ -158,3 +158,36 @@ func TestSetCredentialsValidation(t *testing.T) {
 		t.Error("password longer than bcrypt handles accepted")
 	}
 }
+
+// The forwards API passes requests to the daemon's handlers and lists live.
+func TestForwardsAPI(t *testing.T) {
+	s, h, _ := authServer(t)
+	var have []map[string]interface{}
+	s.SetForwardHandlers(
+		func(name, protocol, listen, target string) error {
+			have = append(have, map[string]interface{}{"name": name, "protocol": protocol, "listen_addr": listen, "target_addr": target})
+			return nil
+		},
+		func(name string) error { have = nil; return nil },
+		func() []map[string]interface{} { return have },
+	)
+	bearer := map[string]string{"Authorization": "Bearer " + s.AuthToken(), "Content-Type": "application/json"}
+
+	if rec := do(h, "POST", "/api/forwards", `{"name":"cam","protocol":"udp","listen_addr":"127.0.0.1:8554","target_addr":"10.100.0.2:8554"}`, nil, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated create: %d", rec.Code)
+	}
+	if rec := do(h, "POST", "/api/forwards", `{"name":"cam","protocol":"udp","listen_addr":"127.0.0.1:8554","target_addr":"10.100.0.2:8554"}`, bearer, nil); rec.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body)
+	}
+	rec := do(h, "GET", "/api/forwards", "", bearer, nil)
+	var got []map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got) != 1 || got[0]["target_addr"] != "10.100.0.2:8554" || got[0]["protocol"] != "udp" {
+		t.Fatalf("list: %s", rec.Body)
+	}
+	if rec := do(h, "DELETE", "/api/forwards?name=cam", "", bearer, nil); rec.Code != http.StatusOK {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	if rec := do(h, "GET", "/api/forwards", "", bearer, nil); strings.TrimSpace(rec.Body.String()) != "null" && strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("list after delete: %s", rec.Body)
+	}
+}

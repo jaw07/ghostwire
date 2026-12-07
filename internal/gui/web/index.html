@@ -130,38 +130,40 @@
         </div>
 
         <div class="card" style="margin-top: 20px;">
-            <h2>MAVLink</h2>
-            <div id="mavlink-links" style="margin-bottom: 12px;"></div>
-            <details id="mavlink-form" style="margin-top: 8px;">
-                <summary style="cursor: pointer; color: #3b82f6; font-size: 14px; font-weight: 500; outline: none;">+ Connect to Flight Controller</summary>
+            <h2>Port forwards</h2>
+            <div id="forwards" style="margin-bottom: 12px;"></div>
+            <details id="forward-form" style="margin-top: 8px;">
+                <summary style="cursor: pointer; color: #3b82f6; font-size: 14px; font-weight: 500; outline: none;">+ Add a forward</summary>
                 <div style="margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
-                    <div style="grid-column: 1 / -1;">
-                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;">Drone Node</label>
-                        <select id="mav-drone-node" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none;">
-                            <option value="">Select node with flight controller...</option>
-                        </select>
+                    <div>
+                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;" for="fwd-host">Send to</label>
+                        <input type="text" id="fwd-host" list="fwd-peers" placeholder="node or address" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none; box-sizing: border-box;">
+                        <datalist id="fwd-peers"></datalist>
                     </div>
                     <div>
-                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;">FC Port</label>
-                        <input type="text" id="mav-fc-port" value="5760" placeholder="5760" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none; box-sizing: border-box;" />
+                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;" for="fwd-port">Port there</label>
+                        <input type="text" id="fwd-port" inputmode="numeric" placeholder="e.g. 5760" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none; box-sizing: border-box;">
                     </div>
                     <div>
-                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;">Protocol</label>
-                        <select id="mav-protocol" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none;">
+                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;" for="fwd-protocol">Protocol</label>
+                        <select id="fwd-protocol" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none; box-sizing: border-box;">
                             <option value="tcp">TCP</option>
                             <option value="udp">UDP</option>
                         </select>
                     </div>
                     <div>
-                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;">GCS Listen Port</label>
-                        <input type="text" id="mav-gcs-port" value="14550" placeholder="14550" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none; box-sizing: border-box;" />
+                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;" for="fwd-listen-port">Port on this machine</label>
+                        <input type="text" id="fwd-listen-port" inputmode="numeric" placeholder="same port" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none; box-sizing: border-box;">
                     </div>
                     <div style="grid-column: 1 / -1;">
-                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;">Connection Name</label>
-                        <input type="text" id="mav-name" placeholder="e.g. drone-1" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none; box-sizing: border-box;" />
+                        <label style="font-size: 12px; color: #666; display: block; margin-bottom: 4px;" for="fwd-name">Name</label>
+                        <input type="text" id="fwd-name" placeholder="optional" style="width: 100%; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; padding: 8px 12px; color: #e0e0e0; font-size: 14px; outline: none; box-sizing: border-box;">
                     </div>
+                    <label style="grid-column: 1 / -1; font-size: 13px; color: #aaa;">
+                        <input type="checkbox" id="fwd-public"> Let other machines on this network use it
+                    </label>
                     <div style="grid-column: 1 / -1;">
-                        <button class="btn btn-primary" onclick="createMAVLink()" style="width: 100%;">Connect</button>
+                        <button class="btn btn-primary" id="fwd-add" style="width: 100%;">Add</button>
                     </div>
                 </div>
             </details>
@@ -295,7 +297,7 @@
             if (!peers || peers.length === 0) {
                 list.innerHTML = '<li class="peer" style="color: #666; justify-content: center;">No peers connected</li>';
                 knownPeers = [];
-                updateMAVLinkPeerDropdown();
+                updateForwardPeers();
                 return;
             }
 
@@ -309,9 +311,9 @@
                 </li>
             `).join('');
 
-            // Update MAVLink peer dropdown
+            // Update the node suggestions for port forwards
             knownPeers = peers;
-            updateMAVLinkPeerDropdown();
+            updateForwardPeers();
         }
 
         function showError(msg) {
@@ -360,7 +362,7 @@
                         if (msg.type === 'status') updateStatus(msg.data);
                         if (msg.type === 'peers') updatePeers(msg.data);
                         if (msg.type === 'chat') updateChat(msg.data);
-                        if (msg.type === 'mavlink_links') updateMAVLinkLinks(msg.data);
+                        if (msg.type === 'forwards') updateForwards(msg.data);
                     }
                 } catch (e) {
                     console.error('Failed to parse message:', e);
@@ -437,108 +439,107 @@
             }
         }
 
-        // -- MAVLink --
+        // -- Port forwards --
 
         let knownPeers = []; // cached from updatePeers
 
-        function updateMAVLinkPeerDropdown() {
-            const sel = document.getElementById('mav-drone-node');
-            const prev = sel.value;
-            sel.innerHTML = '<option value="">Select node with flight controller...</option>';
+        // The "Send to" box suggests mesh nodes by name; any address also works.
+        function updateForwardPeers() {
+            const list = document.getElementById('fwd-peers');
+            list.innerHTML = '';
             knownPeers.forEach(p => {
                 const opt = document.createElement('option');
-                opt.value = p.mesh_ip;
-                opt.textContent = p.node_id + ' (' + p.mesh_ip + ')';
-                sel.appendChild(opt);
+                opt.value = p.node_id;
+                opt.label = p.mesh_ip;
+                list.appendChild(opt);
             });
-            if (prev) sel.value = prev;
         }
 
-        function updateMAVLinkLinks(links) {
-            const container = document.getElementById('mavlink-links');
+        function updateForwards(links) {
+            const container = document.getElementById('forwards');
             if (!links || links.length === 0) {
-                container.innerHTML = '<div style="color: #666; font-size: 13px; padding: 8px;">No active connections</div>';
+                container.innerHTML = '<div style="color: #666; font-size: 13px; padding: 8px;">No forwards</div>';
                 return;
             }
             container.innerHTML = links.map(link => {
                 const isConn = link.status === 'connected' || (link.active_conns || 0) > 0;
                 const statusColor = isConn ? '#4ade80' : '#888';
-                const statusText = isConn ? 'connected' : 'listening';
+                const statusText = isConn ? 'in use' : 'listening';
                 return `<div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; margin-bottom: 6px; background: #0a0a0a; border-radius: 6px;">
                     <div style="flex: 1;">
                         <div><span style="font-weight: 500; color: #fff;">${esc(link.name)}</span>
                         <span style="color: #555; font-size: 12px; margin-left: 8px;">${esc((link.protocol || '').toUpperCase())}</span></div>
                         <div style="font-size: 12px; color: #666; font-family: monospace; margin-top: 2px;">
-                            GCS :${esc((link.listen_addr||'').split(':').pop())} → ${esc(link.target_addr)}
+                            ${esc(link.listen_addr)} → ${esc(link.target_addr)}
                         </div>
                     </div>
                     <div style="display: flex; align-items: center; gap: 10px;">
                         <span style="font-size: 11px; color: #555;">↑${formatBytes(link.bytes_sent||0)} ↓${formatBytes(link.bytes_recv||0)}</span>
                         <div style="width: 8px; height: 8px; border-radius: 50%; background: ${statusColor};" title="${statusText}"></div>
-                        <button class="mav-delete" data-name="${esc(link.name)}"
+                        <button class="fwd-delete" data-name="${esc(link.name)}" title="Remove"
                             style="background:none;border:none;color:#dc2626;cursor:pointer;font-size:14px;padding:2px 4px;">✕</button>
                     </div>
                 </div>`;
             }).join('');
         }
 
-        // Delete buttons carry the link name in a data attribute and are handled
-        // by one delegated listener, so the name is never spliced into script.
-        document.getElementById('mavlink-links').addEventListener('click', ev => {
-            const btn = ev.target.closest('.mav-delete');
-            if (btn) deleteMAVLink(btn.dataset.name);
+        // Delete buttons carry the name in a data attribute and are handled by
+        // one delegated listener, so the name is never spliced into script.
+        document.getElementById('forwards').addEventListener('click', ev => {
+            const btn = ev.target.closest('.fwd-delete');
+            if (btn) deleteForward(btn.dataset.name);
         });
+        document.getElementById('fwd-add').addEventListener('click', createForward);
 
-        async function createMAVLink() {
-            const nodeIP = document.getElementById('mav-drone-node').value;
-            const fcPort = document.getElementById('mav-fc-port').value.trim() || '5760';
-            const protocol = document.getElementById('mav-protocol').value;
-            const gcsPort = document.getElementById('mav-gcs-port').value.trim() || '14550';
-            let name = document.getElementById('mav-name').value.trim();
+        function validPort(v) { return /^[0-9]{1,5}$/.test(v) && +v >= 1 && +v <= 65535; }
 
-            if (!nodeIP) { showError('Select a drone node'); return; }
+        async function createForward() {
+            const typed = document.getElementById('fwd-host').value.trim();
+            const port = document.getElementById('fwd-port').value.trim();
+            const protocol = document.getElementById('fwd-protocol').value;
+            const listenPort = document.getElementById('fwd-listen-port').value.trim() || port;
+            if (!typed) { showError('Enter a node or an address to send to'); return; }
+            if (!validPort(port) || !validPort(listenPort)) { showError('Ports must be between 1 and 65535'); return; }
 
-            // Auto-generate name if empty
-            if (!name) {
-                const nodeName = document.querySelector('#mav-drone-node option:checked').textContent.split(' ')[0];
-                name = nodeName + '-fc';
-            }
-
-            const target = nodeIP + ':' + fcPort;
-            const listen = '0.0.0.0:' + gcsPort;
+            // A node name stands for that node's mesh address.
+            const peer = knownPeers.find(p => p.node_id === typed);
+            const host = peer ? peer.mesh_ip : typed;
+            const name = document.getElementById('fwd-name').value.trim() || `${typed}-${port}-${protocol}`;
+            const bind = document.getElementById('fwd-public').checked ? '0.0.0.0' : '127.0.0.1';
+            const target = (host.includes(':') && !host.startsWith('[') ? `[${host}]` : host) + ':' + port;
 
             try {
-                const res = await api('/api/mavlink/links', {
+                const res = await api('/api/forwards', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name, protocol, listen_addr: listen, target_addr: target })
+                    body: JSON.stringify({ name, protocol, listen_addr: bind + ':' + listenPort, target_addr: target })
                 });
                 if (!res.ok) {
-                    const e = await res.json();
-                    showError(e.error || 'Failed to create link');
+                    const e = await res.json().catch(() => ({}));
+                    showError(e.error || 'Could not add the forward');
                     return;
                 }
-                document.getElementById('mav-name').value = '';
-                document.getElementById('mavlink-form').removeAttribute('open');
-                fetchMAVLinkLinks();
+                document.getElementById('fwd-name').value = '';
+                document.getElementById('forward-form').removeAttribute('open');
+                fetchForwards();
             } catch (e) {
                 showError('Failed: ' + e.message);
             }
         }
 
-        async function deleteMAVLink(name) {
+        async function deleteForward(name) {
             try {
-                await api('/api/mavlink/links?name=' + encodeURIComponent(name), { method: 'DELETE' });
-                fetchMAVLinkLinks();
+                await api('/api/forwards?name=' + encodeURIComponent(name), { method: 'DELETE' });
+                fetchForwards();
             } catch (e) {
-                console.error('Failed to delete MAVLink link:', e);
+                console.error('Failed to remove forward:', e);
             }
         }
 
-        async function fetchMAVLinkLinks() {
+        async function fetchForwards() {
             try {
-                const res = await api('/api/mavlink/links');
-                if (res.ok) updateMAVLinkLinks(await res.json());
+                const res = await api('/api/forwards');
+                if (res.ok) updateForwards(await res.json());
             } catch (e) {}
         }
 
@@ -546,14 +547,14 @@
             fetchStatus();
             fetchPeers();
             fetchChat();
-            fetchMAVLinkLinks();
+            fetchForwards();
             connectWebSocket();   // real-time updates
             if (started) return;
             started = true;
             // Periodic refresh as fallback
             setInterval(() => { if (document.getElementById('login-overlay').style.display !== 'flex') fetchStatus(); }, 5000);
             setInterval(() => { if (document.getElementById('login-overlay').style.display !== 'flex') fetchPeers(); }, 5000);
-            setInterval(() => { if (document.getElementById('login-overlay').style.display !== 'flex') fetchMAVLinkLinks(); }, 3000);
+            setInterval(() => { if (document.getElementById('login-overlay').style.display !== 'flex') fetchForwards(); }, 3000);
         }
 
         document.getElementById('login-form').addEventListener('submit', signIn);

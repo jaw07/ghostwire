@@ -1,4 +1,4 @@
-package mavlink
+package forward
 
 import (
 	"fmt"
@@ -130,7 +130,7 @@ func TestForwarderTCPForward(t *testing.T) {
 	}
 	defer conn.Close()
 
-	msg := []byte("hello mavlink")
+	msg := []byte("hello over tcp")
 	if _, err := conn.Write(msg); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestForwarderUDPForward(t *testing.T) {
 	}
 	defer gcsConn.Close()
 
-	msg := []byte("hello udp mavlink")
+	msg := []byte("hello over udp")
 	if _, err := gcsConn.Write(msg); err != nil {
 		t.Fatalf("write: %v", err)
 	}
