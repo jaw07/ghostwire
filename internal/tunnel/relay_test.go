@@ -311,12 +311,18 @@ func TestRelayEndToEnd(t *testing.T) {
 		mr.Tick()
 		return ma.DirectAlive("r") && mb.DirectAlive("r") && mr.DirectAlive("a") && mr.DirectAlive("b")
 	})
-	time.Sleep(6 * time.Second) // one keepalive from the relay reaches each node
-	ma.Tick()
-	mb.Tick()
+
+	// (Checked against a monitor that has only just seen B, so the result
+	// does not depend on how long the nodes took to reach the relay.)
+	fresh := NewRouteMonitor(a.dev, false, relays, false)
+	fresh.Tick()
 	if pa, _ := a.dev.GetPeer("b"); pa.Via != "" {
 		t.Fatalf("B was relayed inside its grace period (via %q)", pa.Via)
 	}
+
+	time.Sleep(6 * time.Second) // a keepalive from the relay reaches each node
+	ma.Tick()
+	mb.Tick()
 
 	skew = linkGrace + time.Second
 	ma.Tick()
