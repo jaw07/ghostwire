@@ -107,15 +107,22 @@ func (d *Device) SetPeerEndpoint(nodeID, addr string) error {
 		return fmt.Errorf("peer %s not found", nodeID)
 	}
 	// Now that there is somewhere to send, keep the path alive.
-	return d.wgDevice.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=%s\npersistent_keepalive_interval=25\n", keyToHex(peer.PublicKey[:]), addr))
+	return d.wgDevice.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=%s\npersistent_keepalive_interval=%d\n", keyToHex(peer.PublicKey[:]), addr, PeerKeepalive))
 }
+
+// PeerKeepalive is the WireGuard keepalive interval, in seconds, for every
+// peer with a known address. It is short because it sets how quickly a dead
+// path is detected (see linkAliveWindow); the cost is one 32-byte packet per
+// peer every five seconds.
+const PeerKeepalive = 5
 
 // Timing of the route monitor.
 const (
 	// linkAliveWindow is how recently a direct link must have received
-	// something to count as up. Peers send a keepalive every 25 seconds, so a
-	// working link is never quiet for this long.
-	linkAliveWindow = 60 * time.Second
+	// something to count as up. Peers send a keepalive every
+	// PeerKeepalive seconds, so a working link is never quiet for this long;
+	// a dead one is noticed, and its traffic moved to a relay, within it.
+	linkAliveWindow = 15 * time.Second
 	// linkGrace is how long a newly added peer gets to complete its first
 	// direct handshake before its traffic is sent through a relay.
 	linkGrace = 10 * time.Second

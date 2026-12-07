@@ -26,6 +26,11 @@ $DC up -d relay gw-a node-a >/dev/null 2>&1 || exit 1
 WANIF=$(x gw-a sh -c "ip -o -4 addr | awk '/10\.213\.0\./{print \$2}'")
 x gw-a iptables -t nat -A POSTROUTING -o "$WANIF" -j MASQUERADE
 x node-a ip route replace default via 10.213.1.254
+# Docker's host routes between its bridges; make the node unreachable from
+# outside its LAN, as behind a real NAT, so everything crosses the shaped link.
+x relay ip route add blackhole 10.213.1.0/24
+x node-a iptables -A INPUT -i eth0 ! -s 10.213.1.0/24 -m conntrack --ctstate NEW -j DROP
+x gw-a iptables -A INPUT -i "$WANIF" -m conntrack --ctstate NEW -j DROP
 # Segmentation offload hands the loss emulator several datagrams as one unit,
 # which it then drops together. Turn it off so loss is per packet, as on a
 # real link.
@@ -35,11 +40,15 @@ for n in relay gw-a node-a; do
   done
 done
 
+LANIF=$(x gw-a sh -c "ip -o -4 addr | awk '/10\.213\.1\./{print \$2}'")
+# Both directions are shaped on the router, where packets arrive one at a
+# time. Shaping on the sending host itself would act on batches of packets
+# (segmentation offload happens after the queue) and drop them together.
 shape() { # shape LOSS_PERCENT
-  x relay tc qdisc replace dev eth0 root netem delay ${DELAY}ms loss "$1"% limit 10000
-  x gw-a  tc qdisc replace dev "$WANIF" root netem delay ${DELAY}ms loss "$1"% limit 10000
+  x gw-a tc qdisc replace dev "$WANIF" root netem delay ${DELAY}ms loss "$1"% limit 10000
+  x gw-a tc qdisc replace dev "$LANIF" root netem delay ${DELAY}ms loss "$1"% limit 10000
 }
-unshape() { x relay tc qdisc del dev eth0 root 2>/dev/null; x gw-a tc qdisc del dev "$WANIF" root 2>/dev/null; }
+unshape() { x gw-a tc qdisc del dev "$WANIF" root 2>/dev/null; x gw-a tc qdisc del dev "$LANIF" root 2>/dev/null; }
 
 measure() { # measure LABEL LOSS
   shape "$2"; sleep 2
@@ -52,8 +61,7 @@ measure() { # measure LABEL LOSS
   local ploss; ploss=$(x node-a sh -c "grep -o '[0-9.]*% packet loss' /tmp/ping.out | cut -d% -f1")
   # Real video: 10 s of 720p30 at 2 Mbit/s sent as RTP (what RTSP and WebRTC
   # carry; the receiver has a reorder buffer), once as H.264 and once as
-  # H.265, decoded at the far end. Reports frames decoded out of 300 and the
-  # number of decoder complaints.
+  # H.265, decoded at the far end.
   local vid=""
   if [ "${VIDEO:-1}" = 1 ]; then
     for enc in libx264 libx265; do
@@ -66,8 +74,8 @@ measure() { # measure LABEL LOSS
       for i in $(seq 1 15); do x relay grep -q '^done' /tmp/v.err 2>/dev/null && break; sleep 1; done
       x relay pkill ffmpeg >/dev/null 2>&1; sleep 1
       local frames; frames=$(x relay sh -c "tr '\r' '\n' < /tmp/v.err | grep -o 'frame= *[0-9]*' | tail -1 | tr -dc 0-9")
-      local errs; errs=$(x relay sh -c "grep -ciE 'error|conceal|missing|corrupt|invalid' /tmp/v.err")
-      vid="$vid ${enc#lib}:${frames:-0}/300,${errs}err"
+      local errs; errs=$(x relay sh -c "grep -ciE 'error|conceal|corrupt|invalid|could not find ref|illegal|out of range|cabac|no frame' /tmp/v.err")
+      vid="$vid ${enc#lib}:${frames:-0}fr,${errs}err"
     done
   fi
   set -- "$1" "$2" $rtt "${ploss:-?}" $udp
@@ -93,10 +101,11 @@ run() { # run LABEL init-args...
 }
 
 echo "link: ${DELAY} ms each way (a ${DELAY}x2 ms round trip); loss applied in both directions"
-printf '%-22s %6s  %6s %6s %6s   %7s   %11s  %-9s %s\n' transport loss "p50ms" "p99ms" "maxms" "pingloss" "udp-jitter" "udp-loss" "video: frames decoded, decoder errors"
+printf '%-22s %6s  %6s %6s %6s   %7s   %11s  %-9s %s\n' transport loss "p50ms" "p99ms" "maxms" "pingloss" "udp-jitter" "udp-loss" "video: frames decoded, decoder error lines"
 run "direct"            --transport direct
 run "udp-obfs"          --transport udp-obfs
 run "udp-obfs + fec 4"  --transport udp-obfs --fec 4
 run "udp-obfs + fec 2"  --transport udp-obfs --fec 2
+run "udp-obfs + fec 1"  --transport udp-obfs --fec 1
 run "quic"              --transport quic
 run "https-mimic"       --transport https-mimic

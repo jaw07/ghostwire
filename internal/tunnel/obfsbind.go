@@ -61,8 +61,9 @@ const (
 type ObfsConfig struct {
 	// Secret is the mesh secret the masking key is derived from.
 	Secret []byte
-	// FEC is the number of data packets per parity packet (2-32). 0 disables
-	// forward error correction. It is a sender-side setting: a receiver
+	// FEC is the number of data packets per parity packet (1-32). 1 sends a
+	// repair copy of every packet (full redundancy, double the bandwidth).
+	// 0 disables forward error correction. It is a sender-side setting: a receiver
 	// handles whatever arrives.
 	FEC int
 }
@@ -111,7 +112,7 @@ func NewObfsBind(inner conn.Bind, cfg *ObfsConfig) *ObfsBind {
 		tx:    make(map[netip.Addr]*fecTx),
 		rx:    make(map[fecRxKey]*fecRx),
 	}
-	if b.fecK < 2 || b.fecK > fecMaxGroup {
+	if b.fecK < 1 || b.fecK > fecMaxGroup {
 		b.fecK = 0
 	}
 	io.ReadFull(hkdf.New(sha256.New, cfg.Secret, []byte("ghostwire-udp-obfs-v1"), nil), b.key[:])
@@ -182,8 +183,14 @@ func (b *ObfsBind) seal(dst []byte, kind byte, group uint32, index byte, payload
 func (b *ObfsBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	// Space for len(bufs) packets plus parity. Batches are small, so slices
 	// of pooled buffers are taken per packet.
-	out := make([][]byte, 0, len(bufs)+len(bufs)/2+1)
-	held := make([]*[]byte, 0, cap(out))
+	out := make([][]byte, 0, len(bufs))
+	// Repair packets go out in a batch of their own. The UDP stack may hand
+	// a batch to the network as a single unit (segmentation offload), and
+	// anything that drops that unit — a full local queue, a driver — drops
+	// every packet in it. A repair packet that shares its data packets' fate
+	// repairs nothing.
+	var parity [][]byte
+	held := make([]*[]byte, 0, 2*len(bufs)+1)
 	take := func() []byte {
 		p := b.pool.Get().(*[]byte)
 		held = append(held, p)
@@ -230,7 +237,7 @@ func (b *ObfsBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		tx.n++
 		if tx.n == b.fecK {
 			pbuf := take()
-			out = append(out, pbuf[:b.seal(pbuf, obfsKindParity, tx.group, byte(tx.n), tx.acc[:2+tx.maxLen])])
+			parity = append(parity, pbuf[:b.seal(pbuf, obfsKindParity, tx.group, byte(tx.n), tx.acc[:2+tx.maxLen])])
 			tx.group++
 			tx.n, tx.maxLen = 0, 0
 			clear(tx.acc[:])
@@ -239,12 +246,14 @@ func (b *ObfsBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 
 	// The inner bind accepts at most its own batch size per call.
 	max := b.inner.BatchSize()
-	for len(out) > 0 {
-		n := min(len(out), max)
-		if err := b.inner.Send(out[:n], ep); err != nil {
-			return err
+	for _, batch := range [][][]byte{out, parity} {
+		for len(batch) > 0 {
+			n := min(len(batch), max)
+			if err := b.inner.Send(batch[:n], ep); err != nil {
+				return err
+			}
+			batch = batch[n:]
 		}
-		out = out[n:]
 	}
 	return nil
 }
@@ -297,7 +306,7 @@ func (b *ObfsBind) open(buf []byte, size int, ep conn.Endpoint) int {
 
 	case obfsKindParity:
 		k := int(index)
-		if k < 2 || k > fecMaxGroup || len(payload) < 2 || len(payload) > 2+obfsMaxPacket || ep == nil {
+		if k < 1 || k > fecMaxGroup || len(payload) < 2 || len(payload) > 2+obfsMaxPacket || ep == nil {
 			return 0
 		}
 		b.rxMu.Lock()

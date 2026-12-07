@@ -173,9 +173,13 @@ func TestFECBoundaries(t *testing.T) {
 			t.Fatal("double loss: a packet that was never sent was delivered")
 		}
 	}
-	// A duplicated datagram does not corrupt a later repair.
-	_, _, rx3 := obfsPair(k)
-	dup := append([][]byte{wire.sent[0]}, wire.sent[:k+1]...)
+	// A duplicated datagram does not corrupt a later repair. (Sent one packet
+	// per call, so the wire order is the four data packets, then parity.)
+	tx4, wire4, rx3 := obfsPair(k)
+	for _, p := range pkts[:k] {
+		tx4.Send([][]byte{p}, ep)
+	}
+	dup := append([][]byte{wire4.sent[0]}, wire4.sent...)
 	if got := recvAll(rx3, dup, map[int]bool{3: true}); !bytes.Equal(got[len(got)-1], pkts[2]) {
 		t.Fatal("repair after a duplicate produced the wrong packet")
 	}
@@ -191,5 +195,35 @@ func BenchmarkObfsSeal(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		wire.sent = wire.sent[:0]
 		tx.Send(bufs, ep)
+	}
+}
+
+// FEC 1 is full redundancy: every packet is followed by a repair copy, so any
+// single datagram can be lost.
+func TestFECOneDuplicates(t *testing.T) {
+	tx, wire, _ := obfsPair(1)
+	pkts := testPackets(4)
+	ep := &memEndpoint{addr: "10.0.0.2:1"}
+	for _, p := range pkts {
+		tx.Send([][]byte{p}, ep)
+	}
+	if len(wire.sent) != 8 {
+		t.Fatalf("%d datagrams for 4 packets, want 8", len(wire.sent))
+	}
+	// Lose every data packet: the copies deliver all four.
+	_, _, rx := obfsPair(0)
+	got := recvAll(rx, wire.sent, map[int]bool{0: true, 2: true, 4: true, 6: true})
+	if len(got) != 4 {
+		t.Fatalf("delivered %d, want 4", len(got))
+	}
+	for i := range pkts {
+		if !bytes.Equal(got[i], pkts[i]) {
+			t.Fatalf("packet %d differs", i)
+		}
+	}
+	// Lose nothing: no duplicates are delivered.
+	_, _, rx2 := obfsPair(0)
+	if got := recvAll(rx2, wire.sent, nil); len(got) != 4 {
+		t.Fatalf("no loss: delivered %d, want 4 (duplicates must be suppressed)", len(got))
 	}
 }

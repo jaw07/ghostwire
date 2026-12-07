@@ -804,7 +804,7 @@ func startDaemon(configDir string, foreground bool) error {
 							PublicKey:           pubKey,
 							MeshIP:              m.MeshIP,
 							Endpoints:           []string{ep},
-							PersistentKeepalive: 25,
+							PersistentKeepalive: tunnel.PeerKeepalive,
 							Roles:               m.Roles,
 						})
 						if err := dev.AddPeer(peer); err != nil {
@@ -856,7 +856,7 @@ func startDaemon(configDir string, foreground bool) error {
 			dev.RegisterKnockPeer(keyBytes)
 			if err := dev.AddPeer(tunnel.NewPeer(&tunnel.PeerConfig{
 				NodeID: m.NodeID, PublicKey: pubKey, MeshIP: m.MeshIP,
-				Endpoints: []string{ep}, PersistentKeepalive: 25, Roles: m.Roles,
+				Endpoints: []string{ep}, PersistentKeepalive: tunnel.PeerKeepalive, Roles: m.Roles,
 			})); err != nil {
 				fmt.Printf("  Warning: could not re-add peer %s with its new key: %v\n", m.NodeID, err)
 				return
@@ -1499,7 +1499,7 @@ func addPeerFromConfig(dev *tunnel.Device, peerCfg *config.PeerConfig) error {
 
 	// A peer with no known address cannot be sent keepalives; asking for them
 	// only produces an error line every few seconds until it connects.
-	keepalive := 25
+	keepalive := tunnel.PeerKeepalive
 	if len(peerCfg.Endpoints) == 0 {
 		keepalive = 0
 	}

@@ -124,8 +124,8 @@ type DirectTransportConfig struct {
 	Enabled    bool `yaml:"enabled"`
 	ListenPort int  `yaml:"listen_port,omitempty"`
 	// FEC, for the udp-obfs transport: send one parity packet after every
-	// FEC data packets (2-32), so a single lost packet per group is repaired
-	// without retransmission. 0 disables it.
+	// FEC data packets (1-32), so a single lost packet per group is repaired
+	// without retransmission. 1 sends every packet twice; 0 disables it.
 	FEC        int    `yaml:"fec,omitempty"`
 	ListenAddr string `yaml:"listen_addr,omitempty"`
 }
