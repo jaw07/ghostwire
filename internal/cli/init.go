@@ -33,6 +33,7 @@ func newInitCmd() *cobra.Command {
 		wgPort            int
 		hostHeader        string
 		obfuscate         bool
+		fec               int
 	)
 
 	cmd := &cobra.Command{
@@ -69,10 +70,17 @@ The admin config will be saved to the output directory.`,
 			}
 
 			switch transportMode {
-			case "https-mimic", "direct", "hybrid":
+			case "https-mimic", "direct", "hybrid", "udp-obfs", "quic":
 			default:
-				return fmt.Errorf("invalid --transport %q (valid: https-mimic, direct, hybrid)", transportMode)
+				return fmt.Errorf("invalid --transport %q (valid: direct, udp-obfs, quic, https-mimic, hybrid)", transportMode)
 			}
+			if fec < 0 || fec > 32 {
+				return fmt.Errorf("invalid --fec %d: use 0 (off) or 1-32", fec)
+			}
+			if fec != 0 && transportMode != "udp-obfs" {
+				return fmt.Errorf("--fec applies to --transport udp-obfs")
+			}
+			initFEC = fec
 			if wgPort < 1 || wgPort > 65535 {
 				return fmt.Errorf("invalid --wg-port %d", wgPort)
 			}
@@ -90,7 +98,8 @@ The admin config will be saved to the output directory.`,
 	cmd.Flags().StringVar(&serverName, "server-name", "", "TLS server name (SNI) for HTTPS transport")
 	cmd.Flags().StringVar(&listenAddr, "listen", ":443", "listen address for HTTPS transport")
 	cmd.Flags().StringVar(&advertiseEndpoint, "advertise", "", "host:port enrolling nodes should dial for the transport (e.g. behind a tunnel/NAT)")
-	cmd.Flags().StringVar(&transportMode, "transport", "https-mimic", "mesh transport: https-mimic (obfuscated, TCP), direct (peer-to-peer WireGuard UDP, lowest latency), hybrid (direct UDP, also accepts https-mimic)")
+	cmd.Flags().StringVar(&transportMode, "transport", "https-mimic", "mesh transport: direct (plain WireGuard UDP), udp-obfs (UDP masked as random bytes, optional FEC), quic (QUIC datagrams, looks like HTTP/3), https-mimic (TLS WebSocket over TCP), hybrid (direct UDP, also accepts https-mimic)")
+	cmd.Flags().IntVar(&fec, "fec", 0, "with udp-obfs: one repair packet per N data packets (1-32), which rebuilds a single lost packet per group without retransmission. Costs 1/N extra bandwidth and adds no delay; 1 sends every packet twice")
 	cmd.Flags().StringVar(&hostHeader, "host-header", "", "HTTP Host for the https-mimic WebSocket upgrade when it differs from --server-name (domain fronting: --server-name is the front domain's SNI, --host-header the real service)")
 	cmd.Flags().BoolVar(&obfuscate, "obfuscate", false, "pad https-mimic frames to common HTTPS sizes (mesh-wide; costs bandwidth)")
 	cmd.Flags().IntVar(&wgPort, "wg-port", config.DefaultDirectPort, "mesh-wide WireGuard UDP port for the direct/hybrid transports")
@@ -100,6 +109,9 @@ The admin config will be saved to the output directory.`,
 
 // initHostHeader carries init --host-header into the generated config.
 var initHostHeader string
+
+// initFEC carries init --fec into the generated config.
+var initFEC int
 
 // initObfuscate carries init --obfuscate into the generated config.
 var initObfuscate bool
@@ -231,6 +243,7 @@ func initializeMesh(meshName, outputDir, subnet, nodeID, serverName, listenAddr,
 				Direct: config.DirectTransportConfig{
 					Enabled:    true,
 					ListenPort: wgPort,
+					FEC:        initFEC,
 				},
 			},
 		},

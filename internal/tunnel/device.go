@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -67,6 +68,12 @@ type Config struct {
 
 	// HTTPS transport config (required if TransportMode is "https" or "hybrid")
 	HTTPSConfig *BindConfig
+
+	// Obfs configures the udp-obfs transport.
+	Obfs *ObfsConfig
+
+	// QUICServerName is the TLS name the quic transport presents and asks for.
+	QUICServerName string
 
 	// Relay makes this node forward packets between peers (see relay.go).
 	Relay bool
@@ -165,6 +172,14 @@ func New(cfg *Config) (*Device, error) {
 			return nil, fmt.Errorf("create hybrid bind: %w", err)
 		}
 		wgBind = hybridBind
+	case "udp-obfs":
+		if cfg.Obfs == nil || len(cfg.Obfs.Secret) == 0 {
+			tunDev.Close()
+			return nil, fmt.Errorf("the udp-obfs transport needs the mesh secret")
+		}
+		wgBind = NewObfsBind(conn.NewDefaultBind(), cfg.Obfs)
+	case "quic":
+		wgBind = NewQUICBind(cfg.QUICServerName)
 	default: // "direct" or empty
 		wgBind = conn.NewDefaultBind()
 	}
@@ -278,6 +293,18 @@ func NewFromConfig(meshCfg *config.MeshConfig, privateKey [32]byte, meshSecret [
 			LocalPublicKey: localPubKey[:],
 			Obfuscate:      meshCfg.Transport.HTTPS.Obfuscate,
 		}
+	case "udp-obfs":
+		cfg.TransportMode = "udp-obfs"
+		cfg.ListenPort = meshCfg.Transport.DirectPort()
+		cfg.Obfs = &ObfsConfig{Secret: meshSecret, FEC: meshCfg.Transport.Direct.FEC}
+		cfg.MTU = 1420 - ObfsOverhead - 6 // 1380: full packets, masked, still fit a 1500-byte path
+	case "quic":
+		cfg.TransportMode = "quic"
+		cfg.QUICServerName = meshCfg.Transport.HTTPS.ServerName
+		if p, perr := strconv.Atoi(meshCfg.Transport.PeerPort()); perr == nil {
+			cfg.ListenPort = p
+		}
+		cfg.MTU = QUICMTU
 	case "direct", "":
 		cfg.TransportMode = "direct"
 		// Listen on the mesh-wide UDP port (not a random one) so peers that

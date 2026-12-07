@@ -121,8 +121,12 @@ type QUICTransportConfig struct {
 
 // DirectTransportConfig configures direct UDP transport (no obfuscation)
 type DirectTransportConfig struct {
-	Enabled    bool   `yaml:"enabled"`
-	ListenPort int    `yaml:"listen_port,omitempty"`
+	Enabled    bool `yaml:"enabled"`
+	ListenPort int  `yaml:"listen_port,omitempty"`
+	// FEC, for the udp-obfs transport: send one parity packet after every
+	// FEC data packets (1-32), so a single lost packet per group is repaired
+	// without retransmission. 1 sends every packet twice; 0 disables it.
+	FEC        int    `yaml:"fec,omitempty"`
 	ListenAddr string `yaml:"listen_addr,omitempty"`
 }
 
@@ -142,7 +146,7 @@ const (
 // (peer-to-peer, lowest latency) rather than the HTTPS-mimic TCP transport.
 func (t TransportConfig) UsesDirectUDP() bool {
 	switch t.Active {
-	case "https-mimic", "https":
+	case "https-mimic", "https", "quic":
 		return false
 	default: // "direct", "hybrid", "" and anything the tunnel treats as direct
 		return true
