@@ -106,7 +106,8 @@ func (d *Device) SetPeerEndpoint(nodeID, addr string) error {
 	if !ok {
 		return fmt.Errorf("peer %s not found", nodeID)
 	}
-	return d.wgDevice.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=%s\n", keyToHex(peer.PublicKey[:]), addr))
+	// Now that there is somewhere to send, keep the path alive.
+	return d.wgDevice.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=%s\npersistent_keepalive_interval=25\n", keyToHex(peer.PublicKey[:]), addr))
 }
 
 // Timing of the route monitor.

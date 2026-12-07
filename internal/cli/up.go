@@ -1325,7 +1325,10 @@ func generateTLSCertWithCA(serverName string, caCert *x509.Certificate, caKey in
 		Subject: pkix.Name{
 			CommonName: serverName,
 		},
-		NotBefore:             time.Now(),
+		// Backdated: a joining machine whose clock runs behind (a VM just
+		// resumed, a board without a battery-backed clock) would otherwise
+		// reject the certificate as not yet valid.
+		NotBefore:             time.Now().Add(-24 * time.Hour),
 		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
 		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
@@ -1494,12 +1497,18 @@ func addPeerFromConfig(dev *tunnel.Device, peerCfg *config.PeerConfig) error {
 	// Register the peer's public key for knock authentication
 	dev.RegisterKnockPeer(pubKeyBytes)
 
+	// A peer with no known address cannot be sent keepalives; asking for them
+	// only produces an error line every few seconds until it connects.
+	keepalive := 25
+	if len(peerCfg.Endpoints) == 0 {
+		keepalive = 0
+	}
 	peer := tunnel.NewPeer(&tunnel.PeerConfig{
 		NodeID:              peerCfg.NodeID,
 		PublicKey:           pubKey,
 		MeshIP:              meshIP,
 		Endpoints:           peerCfg.Endpoints,
-		PersistentKeepalive: 25,
+		PersistentKeepalive: keepalive,
 		Roles:               peerCfg.Roles,
 	})
 
