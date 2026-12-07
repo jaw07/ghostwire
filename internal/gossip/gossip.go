@@ -85,6 +85,9 @@ const (
 	// MsgEndpoints carries, from a relay, the underlay address it observes
 	// each peer's tunnel at. Peers behind NAT use it to aim at each other.
 	MsgEndpoints
+	// MsgRevocations carries the admin's CA-signed revocations of removed
+	// nodes' certificates.
+	MsgRevocations
 )
 
 // Message is a gossip protocol message
@@ -500,7 +503,7 @@ func (g *Gossip) handleMessage(msg *Message, from net.Addr) {
 		g.handleSyncResp(msg)
 	case MsgBroadcast:
 		g.handleBroadcast(msg)
-	case MsgChat, MsgEndpoints:
+	case MsgChat, MsgEndpoints, MsgRevocations:
 		g.handleCustomBroadcast(msg)
 	}
 }

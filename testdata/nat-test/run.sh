@@ -10,12 +10,17 @@
 #
 #   bash testdata/nat-test/run.sh          # run, then tear down
 #   KEEP=1 bash testdata/nat-test/run.sh   # leave the containers up
+#   TRANSPORT=https-mimic bash testdata/nat-test/run.sh              # TCP transport: relay only, no hole punching
+#   TRANSPORT=https-mimic OBFUSCATE=1 bash testdata/nat-test/run.sh  # with frame padding
 set -u
 cd "$(dirname "$0")"
 DC="docker compose -f docker-compose.yml"
 PASS=0; FAIL=0
 C=/etc/ghostwire
 RELAY_WAN=10.213.0.10
+TRANSPORT=${TRANSPORT:-direct}
+INIT_EXTRA=""
+[ "${OBFUSCATE:-0}" = 1 ] && INIT_EXTRA="--obfuscate"
 
 say()  { printf '\033[1;34m[nat]\033[0m %s\n' "$*"; }
 pass() { printf '\033[1;32m[PASS]\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
@@ -97,8 +102,8 @@ join() { # join NODE NAME
   gw "$1" join --token "$tok" --endpoint $RELAY_WAN:8443 --name "$2" -c $C >/dev/null 2>&1
 }
 
-say "creating the mesh on the relay (direct UDP transport)"
-gw relay init --mesh-name nat-test --transport direct --wg-port 51820 --listen :8443 --node-id relay-1 -o $C >/dev/null 2>&1 \
+say "creating the mesh on the relay (transport: $TRANSPORT${INIT_EXTRA:+, padded frames})"
+gw relay init --mesh-name nat-test --transport "$TRANSPORT" --server-name relay.test $INIT_EXTRA --wg-port 51820 --listen :8443 --node-id relay-1 -o $C >/dev/null 2>&1 \
   && pass "mesh initialized" || { fail "init"; exit 1; }
 start relay
 wait_for 30 "relay up" in_log relay "GHOSTWIRE is running" && pass "relay daemon running" || { fail "relay daemon did not start"; logof relay | tail -20; exit 1; }
@@ -136,8 +141,14 @@ iperf() { # iperf FROM TO_MESH_IP SERVER_NODE  -> prints Mbit/s received
   x "$1" iperf3 -c "$2" -t 6 -O 1 -f m 2>/dev/null | awk '/receiver/{print $(NF-2)}' | tail -1
 }
 
-say "hole punching: waiting for a direct path between the NATed nodes"
-if wait_for 120 "direct route" in_log node-a "Route: node-b direct"; then
+if [ "$TRANSPORT" != direct ]; then
+  say "TCP transport: no hole punching, the NATed pair stays on the relay"
+  sleep 20
+  in_log node-a "Route: node-b direct" && fail "node-a claims a direct path to a node it cannot reach" || pass "the pair stays on the relay"
+  x node-a ping -c3 -W1 $MESH_B >/dev/null 2>&1 && pass "traffic keeps flowing through the relay" || fail "relayed traffic stopped"
+  RELAYED=$(iperf node-a $MESH_B node-b)
+  note "throughput node-a -> node-b, via the relay ($TRANSPORT): ${RELAYED:-?} Mbit/s"
+elif wait_for 120 "direct route" in_log node-a "Route: node-b direct"; then
   pass "node-a moved node-b to a direct path (hole punch succeeded)"
   wait_for 60 "b direct" in_log node-b "Route: node-a direct" && pass "node-b moved node-a to a direct path" || fail "node-b stayed on the relay"
   x node-a ping -c3 -W1 $MESH_B >/dev/null 2>&1 && pass "traffic flows on the direct path" || fail "no traffic on the direct path"
@@ -164,7 +175,7 @@ else
 fi
 
 TO_RELAY=$(iperf node-a $MESH_R relay)
-note "throughput node-a -> relay (kernel TUN, direct UDP, one NAT router): ${TO_RELAY:-?} Mbit/s"
+note "throughput node-a -> relay (kernel TUN, $TRANSPORT, one NAT router): ${TO_RELAY:-?} Mbit/s"
 
 say "certificate renewal through the tunnel"
 wait_for 150 "renewal a" in_log node-a "Certificate renewed successfully" && pass "node-a renewed its certificate over the mesh" || { fail "node-a did not renew"; logof node-a | grep -i "renew" | tail -3; }

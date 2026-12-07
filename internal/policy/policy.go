@@ -469,8 +469,10 @@ func DefaultPolicies() *PolicySet {
 					Roles: []string{"operator"},
 				},
 				Resources: ResourceSpec{
-					Nodes:     []string{"*"},
-					Protocols: []string{"tcp", "udp"},
+					Nodes: []string{"*"},
+					// ICMP is included so that, with enforcement on, operators
+					// can still ping each other and the admin.
+					Protocols: []string{"tcp", "udp", "icmp"},
 				},
 				Condition: `dest_roles.exists(r, r == "operator" || r == "relay" || r == "admin")`,
 				Effect:    EffectAllow,

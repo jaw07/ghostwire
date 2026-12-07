@@ -43,6 +43,9 @@ func NewVerifier(rootCert *x509.Certificate, meshID [32]byte) *Verifier {
 	}
 }
 
+// MeshID returns the mesh this verifier accepts certificates for.
+func (v *Verifier) MeshID() [32]byte { return v.meshID }
+
 // VerifiedPeer contains information about a verified peer
 type VerifiedPeer struct {
 	NodeID          string
@@ -59,7 +62,10 @@ type VerifiedPeer struct {
 // grace keeps a node that was offline or partitioned across a renewal from
 // being locked out, while still bounding how long a removed node's last
 // certificate stays useful.
-const ExpiryGrace = 7 * 24 * time.Hour
+//
+// It is a variable so a deployment (or a test) can shorten it; see
+// GHOSTWIRE_CERT_GRACE.
+var ExpiryGrace = 7 * 24 * time.Hour
 
 // VerifyCertificate validates a peer certificate and extracts its information
 func (v *Verifier) VerifyCertificate(cert *x509.Certificate) (*VerifiedPeer, error) {

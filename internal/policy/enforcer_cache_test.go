@@ -78,11 +78,17 @@ func TestCheckPacketCacheKeyedByFlow(t *testing.T) {
 		if got := e.CheckPacket(udpPacket(local, unknown, 5600), "egress"); got != VerdictDrop {
 			t.Fatalf("unknown peer: got %v, want drop", got)
 		}
-		// ICMP to the same peer is not covered by the operator rule.
+		// A different protocol to the same peer is its own flow: ICMP is
+		// allowed for operators, GRE is not covered by any rule.
 		icmp := udpPacket(local, known, 0)
 		icmp[9] = 1
-		if got := e.CheckPacket(icmp, "egress"); got != VerdictDrop {
-			t.Fatalf("icmp: got %v, want drop", got)
+		if got := e.CheckPacket(icmp, "egress"); got != VerdictAllow {
+			t.Fatalf("icmp: got %v, want allow", got)
+		}
+		gre := udpPacket(local, known, 0)
+		gre[9] = 47
+		if got := e.CheckPacket(gre, "egress"); got != VerdictDrop {
+			t.Fatalf("gre: got %v, want drop", got)
 		}
 	}
 }

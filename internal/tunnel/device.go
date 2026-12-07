@@ -508,6 +508,17 @@ func (d *Device) RegisterKnockPeer(pubKey []byte) {
 	}
 }
 
+// UnregisterKnockPeer removes a peer's public key from the HTTPS transport's
+// knock validator, so it can no longer open a transport connection.
+func (d *Device) UnregisterKnockPeer(pubKey []byte) {
+	if httpsBind, ok := d.wgBind.(*HTTPSBind); ok && httpsBind.transport != nil {
+		httpsBind.transport.RemovePeer(pubKey)
+	}
+	if hybridBind, ok := d.wgBind.(*HybridBind); ok && hybridBind.httpsBind != nil && hybridBind.httpsBind.transport != nil {
+		hybridBind.httpsBind.transport.RemovePeer(pubKey)
+	}
+}
+
 // StartTransportListener starts the HTTPS bind's incoming connection listener.
 // This must be called after Up() for nodes that need to accept incoming tunnel connections.
 func (d *Device) StartTransportListener(addr string, tlsConfig *tls.Config) error {

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -121,5 +122,36 @@ func TestEnrollLimiter(t *testing.T) {
 	// After the window elapses, the original IP is allowed again.
 	if !l.allow("1.2.3.4", now.Add(2*time.Minute)) {
 		t.Error("request after window should be allowed")
+	}
+}
+
+// Addresses released by removed nodes are handed out again once the scan
+// reaches the end of the subnet, instead of the pool reporting exhaustion.
+func TestAllocateIPReusesReleasedAddresses(t *testing.T) {
+	s := newTestServer("10.9.0.0/29", "10.9.0.2", "10.9.0.1") // usable: .1 (admin) to .6
+	var got []string
+	for i := 0; i < 5; i++ {
+		ip, err := s.allocateIP(fmt.Sprintf("n%d", i))
+		if err != nil {
+			t.Fatalf("allocation %d: %v", i, err)
+		}
+		got = append(got, ip)
+	}
+	if _, err := s.allocateIP("one-too-many"); err == nil {
+		t.Fatal("allocated from a full pool")
+	}
+
+	// n1 leaves; its address must be available to the next node.
+	released := got[1]
+	delete(s.adminConfig.IPAllocator.Allocated, "n1")
+	ip, err := s.allocateIP("newcomer")
+	if err != nil {
+		t.Fatalf("pool reported exhaustion with a released address available: %v", err)
+	}
+	if ip != released {
+		t.Errorf("got %s, want the released address %s", ip, released)
+	}
+	if _, err := s.allocateIP("again-too-many"); err == nil {
+		t.Fatal("allocated from a full pool after the released address was reused")
 	}
 }

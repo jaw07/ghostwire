@@ -91,6 +91,31 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.handleDeleteMAVLinkLink(w, r)
 	case path == "/enroll/token" && r.Method == "POST":
 		a.handleCreateEnrollToken(w, r)
+	case path == "/enroll/peers" && r.Method == "GET":
+		if a.server == nil || a.server.onListEnrolled == nil {
+			a.writeError(w, http.StatusServiceUnavailable, "enrollment not available on this node")
+			return
+		}
+		peers := a.server.onListEnrolled()
+		if peers == nil {
+			peers = []EnrolledPeer{}
+		}
+		a.writeJSON(w, map[string]interface{}{"peers": peers})
+	case path == "/enroll/peers" && r.Method == "DELETE":
+		if a.server == nil || a.server.onRemovePeer == nil {
+			a.writeError(w, http.StatusServiceUnavailable, "enrollment not available on this node")
+			return
+		}
+		name := r.URL.Query().Get("name")
+		if name == "" {
+			a.writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		if err := a.server.onRemovePeer(name); err != nil {
+			a.writeError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		a.writeJSON(w, map[string]string{"removed": name})
 	default:
 		http.NotFound(w, r)
 	}

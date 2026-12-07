@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"crypto/ed25519"
 	"encoding/base64"
 	"net"
 	"net/netip"
@@ -32,7 +33,8 @@ func TestMemberVerifier(t *testing.T) {
 	}
 	certB64 := base64.StdEncoding.EncodeToString(cert.Raw)
 	wg := base64.StdEncoding.EncodeToString(kp.X25519PublicKey[:])
-	verify := memberVerifier(pki.NewVerifier(ca.RootCert, ca.MeshID))
+	revs := newRevocationStore(ca.RootCert.PublicKey.(ed25519.PublicKey), ca.MeshID)
+	verify := memberVerifier(pki.NewVerifier(ca.RootCert, ca.MeshID), revs, nil)
 
 	good := func() *gossip.Member {
 		return &gossip.Member{NodeID: "node-a", PublicKey: wg, MeshIP: netip.MustParseAddr("10.100.0.5"),
@@ -119,5 +121,85 @@ func TestReissueAdminCert(t *testing.T) {
 	if newPeer.NodeID != oldPeer.NodeID || newPeer.WireGuardPubKey != oldPeer.WireGuardPubKey ||
 		!sameRoleSet(newPeer.Roles, oldPeer.Roles) || !newCert.IPAddresses[0].Equal(oldCert.IPAddresses[0]) {
 		t.Errorf("reissued certificate changed identity: %+v vs %+v", newPeer, oldPeer)
+	}
+}
+
+// A revoked node is refused even though its certificate still verifies; a
+// certificate issued after the revocation (re-enrollment) is accepted; and a
+// revocation not signed by the mesh CA is ignored.
+func TestMemberVerifierRevocation(t *testing.T) {
+	ca, _, err := pki.NewCertificateAuthority(pki.DefaultCAConfig("m"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kp, _ := keys.Generate()
+	cert, _, err := ca.IssueCertificate(&pki.NodeCertRequest{
+		NodeID: "node-a", Roles: []string{pki.RoleOperator}, PublicKey: kp.Ed25519PublicKey,
+		WireGuardPubKey: kp.X25519PublicKey, MeshIP: net.ParseIP("10.100.0.5"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	member := &gossip.Member{NodeID: "node-a", PublicKey: base64.StdEncoding.EncodeToString(kp.X25519PublicKey[:]),
+		MeshIP: netip.MustParseAddr("10.100.0.5"), Roles: []string{pki.RoleOperator},
+		Certificate: base64.StdEncoding.EncodeToString(cert.Raw)}
+
+	caPub := ca.RootCert.PublicKey.(ed25519.PublicKey)
+	revs := newRevocationStore(caPub, ca.MeshID)
+	verify := memberVerifier(pki.NewVerifier(ca.RootCert, ca.MeshID), revs, nil)
+	rev := func(key ed25519.PrivateKey, node string, before int64) config.Revocation {
+		return config.Revocation{NodeID: node, Before: before,
+			Signature: base64.StdEncoding.EncodeToString(pki.SignRevocation(key, ca.MeshID, node, before))}
+	}
+
+	// Forged: signed by some other key.
+	_, otherKey, _ := ed25519.GenerateKey(nil)
+	if revs.add(rev(otherKey, "node-a", time.Now().Unix())) {
+		t.Fatal("a revocation not signed by the CA was accepted")
+	}
+	if _, err := verify(member); err != nil {
+		t.Fatalf("member rejected after a forged revocation: %v", err)
+	}
+
+	// A revocation dated before the certificate was issued does not cover it.
+	if !revs.add(rev(ca.RootKey(), "node-a", time.Now().Add(-time.Hour).Unix())) {
+		t.Fatal("valid revocation rejected")
+	}
+	if _, err := verify(member); err != nil {
+		t.Fatalf("certificate issued after the revocation was refused: %v", err)
+	}
+
+	// Removed now: the certificate is void.
+	if !revs.add(rev(ca.RootKey(), "node-a", time.Now().Unix())) {
+		t.Fatal("valid revocation rejected")
+	}
+	if _, err := verify(member); err == nil {
+		t.Fatal("a revoked certificate was accepted")
+	}
+	// An older revocation does not undo a newer one.
+	if revs.add(rev(ca.RootKey(), "node-a", time.Now().Add(-2*time.Hour).Unix())) {
+		t.Error("an older revocation replaced a newer one")
+	}
+}
+
+// On the admin, a node off the peer list is refused whatever it presents.
+func TestMemberVerifierAdminMembership(t *testing.T) {
+	ca, _, _ := pki.NewCertificateAuthority(pki.DefaultCAConfig("m"))
+	kp, _ := keys.Generate()
+	cert, _, _ := ca.IssueCertificate(&pki.NodeCertRequest{
+		NodeID: "node-a", Roles: []string{pki.RoleOperator}, PublicKey: kp.Ed25519PublicKey,
+		WireGuardPubKey: kp.X25519PublicKey, MeshIP: net.ParseIP("10.100.0.5"),
+	})
+	member := &gossip.Member{NodeID: "node-a", PublicKey: base64.StdEncoding.EncodeToString(kp.X25519PublicKey[:]),
+		MeshIP: netip.MustParseAddr("10.100.0.5"), Roles: []string{pki.RoleOperator},
+		Certificate: base64.StdEncoding.EncodeToString(cert.Raw)}
+	enrolled := true
+	verify := memberVerifier(pki.NewVerifier(ca.RootCert, ca.MeshID), nil, func(string, string) bool { return enrolled })
+	if _, err := verify(member); err != nil {
+		t.Fatalf("enrolled member rejected: %v", err)
+	}
+	enrolled = false
+	if _, err := verify(member); err == nil {
+		t.Fatal("a node no longer enrolled was accepted on its certificate alone")
 	}
 }

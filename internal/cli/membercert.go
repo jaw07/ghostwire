@@ -52,7 +52,7 @@ func certForGossip(certPEM string) string {
 // record is accepted only if its certificate was issued by the mesh CA and
 // names exactly the node ID, WireGuard key, mesh IP and roles the record
 // claims.
-func memberVerifier(v *pki.Verifier) func(*gossip.Member) (time.Time, error) {
+func memberVerifier(v *pki.Verifier, revs *revocationStore, isMember func(nodeID, wgKey string) bool) func(*gossip.Member) (time.Time, error) {
 	return func(m *gossip.Member) (time.Time, error) {
 		der, err := base64.StdEncoding.DecodeString(m.Certificate)
 		if err != nil {
@@ -84,6 +84,15 @@ func memberVerifier(v *pki.Verifier) func(*gossip.Member) (time.Time, error) {
 		}
 		if !sameRoleSet(peer.Roles, m.Roles) {
 			return time.Time{}, fmt.Errorf("certificate roles %v do not match the record's %v", peer.Roles, m.Roles)
+		}
+		// Removed from the mesh: the CA has voided certificates this old.
+		if revs != nil && revs.revoked(m.NodeID, pki.IssuedAt(cert)) {
+			return time.Time{}, fmt.Errorf("certificate for %q has been revoked", m.NodeID)
+		}
+		// The admin has the authoritative list: a valid certificate is not
+		// enough if the node is no longer on it.
+		if isMember != nil && !isMember(m.NodeID, m.PublicKey) {
+			return time.Time{}, fmt.Errorf("%q is not an enrolled node", m.NodeID)
 		}
 		return cert.NotBefore, nil
 	}

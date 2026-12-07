@@ -50,6 +50,7 @@ func init() {
 		newDownCmd(),
 		newStatusCmd(),
 		newTokenCmd(),
+		newPeerCmd(),
 		newPanicCmd(),
 	)
 }

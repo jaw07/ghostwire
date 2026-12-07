@@ -34,6 +34,8 @@ type Server struct {
 	onMAVLinkCreate func(name, protocol, listen, target string) error
 	onMAVLinkDelete func(name string) error
 	onCreateToken   func(roles []string, expires time.Duration, maxUses int, name string) (string, error)
+	onListEnrolled  func() []EnrolledPeer
+	onRemovePeer    func(name string) error
 	onConnect       func(passphrase string) error
 	onDisconnect    func() error
 }
@@ -273,6 +275,22 @@ func (s *Server) SetEnrollHandler(handler func(roles []string, expires time.Dura
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onCreateToken = handler
+}
+
+// EnrolledPeer is a node as the admin has it on record.
+type EnrolledPeer struct {
+	NodeID string   `json:"node_id"`
+	MeshIP string   `json:"mesh_ip"`
+	Roles  []string `json:"roles"`
+}
+
+// SetPeerAdminHandlers sets the callbacks behind the loopback API's enrolled-
+// peer listing and removal (admin nodes only).
+func (s *Server) SetPeerAdminHandlers(list func() []EnrolledPeer, remove func(name string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onListEnrolled = list
+	s.onRemovePeer = remove
 }
 
 // SetConnectionHandlers sets the callbacks invoked by the /connect and
