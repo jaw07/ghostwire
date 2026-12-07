@@ -52,6 +52,7 @@ func init() {
 		newTokenCmd(),
 		newPeerCmd(),
 		newGUICmd(),
+		newForwardCmd(),
 		newPanicCmd(),
 	)
 }

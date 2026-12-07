@@ -32,10 +32,10 @@ import (
 	"github.com/ghostwire/ghostwire/internal/chat"
 	"github.com/ghostwire/ghostwire/internal/config"
 	"github.com/ghostwire/ghostwire/internal/daemon"
+	"github.com/ghostwire/ghostwire/internal/forward"
 	"github.com/ghostwire/ghostwire/internal/gossip"
 	"github.com/ghostwire/ghostwire/internal/gui"
 	"github.com/ghostwire/ghostwire/internal/keys"
-	"github.com/ghostwire/ghostwire/internal/mavlink"
 	"github.com/ghostwire/ghostwire/internal/pki"
 	"github.com/ghostwire/ghostwire/internal/policy"
 	"github.com/ghostwire/ghostwire/internal/tunnel"
@@ -522,7 +522,7 @@ func startDaemon(configDir string, foreground bool) error {
 	// Create GUI server early so gossip callbacks can reference it
 	fmt.Println("Starting GUI server...")
 	guiCfg := &gui.Config{
-		// Bind the management API to loopback only. It exposes peer/chat/MAVLink
+		// Bind the management API to loopback only. It exposes peer/chat/forwarding
 		// control with token auth but no transport encryption; 0.0.0.0 would
 		// expose it to the entire underlay network.
 		ListenAddr: "127.0.0.1:9999",
@@ -660,42 +660,56 @@ func startDaemon(configDir string, foreground bool) error {
 	}
 	fmt.Println("  Chat service initialized")
 
-	// Initialize MAVLink forwarder (configurable TCP/UDP port forwarding)
-	mavForwarder := mavlink.NewForwarder()
+	// Port forwarder: named TCP/UDP forwards from a local port to any host:port
+	forwarder := forward.NewForwarder()
 	if meshNet != nil {
-		// Link targets are mesh addresses: dial them through the mesh stack.
-		mavForwarder.Dial = meshNet.Dial
-	}
-	mavForwarder.OnChange = func(links []mavlink.LinkInfo) {
-		if guiServer != nil {
-			var jsonLinks []map[string]interface{}
-			for _, l := range links {
-				jsonLinks = append(jsonLinks, map[string]interface{}{
-					"name": l.Name, "protocol": l.Protocol,
-					"listen_addr": l.ListenAddr, "target_addr": l.TargetAddr,
-					"status": l.Status, "bytes_sent": l.BytesSent,
-					"bytes_recv": l.BytesRecv, "active_conns": l.ActiveConns,
-				})
+		// The mesh exists only inside this process, so targets on it are
+		// dialed through the mesh stack. Any other target (a device on the
+		// local network, say) is dialed from the host as usual.
+		forwarder.Dial = func(network, address string, timeout time.Duration) (net.Conn, error) {
+			if host, _, err := net.SplitHostPort(address); err == nil {
+				if ip, perr := netip.ParseAddr(host); perr == nil && !inMeshSubnet(meshConfig.MeshSubnet, ip) {
+					return net.DialTimeout(network, address, timeout)
+				}
 			}
-			guiServer.BroadcastMAVLinkLinks(jsonLinks)
+			return meshNet.Dial(network, address, timeout)
 		}
 	}
-	defer mavForwarder.StopAll()
+	forwardsJSON := func(links []forward.LinkInfo) []map[string]interface{} {
+		out := make([]map[string]interface{}, 0, len(links))
+		for _, l := range links {
+			out = append(out, map[string]interface{}{
+				"name": l.Name, "protocol": l.Protocol,
+				"listen_addr": l.ListenAddr, "target_addr": l.TargetAddr,
+				"status": l.Status, "bytes_sent": l.BytesSent,
+				"bytes_recv": l.BytesRecv, "active_conns": l.ActiveConns,
+			})
+		}
+		return out
+	}
+	forwarder.OnChange = func(links []forward.LinkInfo) {
+		if guiServer != nil {
+			guiServer.BroadcastForwards(forwardsJSON(links))
+		}
+	}
+	defer forwarder.StopAll()
 
 	if guiServer != nil {
-		guiServer.SetMAVLinkHandlers(
+		guiServer.SetForwardHandlers(
 			func(name, protocol, listen, target string) error {
-				return mavForwarder.CreateLink(mavlink.LinkConfig{
+				return forwarder.CreateLink(forward.LinkConfig{
 					Name: name, Protocol: protocol,
 					ListenAddr: listen, TargetAddr: target,
 				})
 			},
 			func(name string) error {
-				return mavForwarder.RemoveLink(name)
+				return forwarder.RemoveLink(name)
 			},
+			// Listed live, so the byte counters are current.
+			func() []map[string]interface{} { return forwardsJSON(forwarder.List()) },
 		)
 	}
-	fmt.Println("  MAVLink forwarder initialized")
+	fmt.Println("  Port forwarder initialized")
 
 	// Transport port used when rewriting gossip-advertised endpoints (which
 	// carry the gossip port) into WireGuard tunnel endpoints: the mesh-wide
@@ -1559,4 +1573,10 @@ func newDownCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&force, "force", false, "force immediate shutdown (SIGKILL)")
 
 	return cmd
+}
+
+// inMeshSubnet reports whether ip is an address inside the mesh subnet.
+func inMeshSubnet(subnet string, ip netip.Addr) bool {
+	prefix, err := netip.ParsePrefix(subnet)
+	return err == nil && prefix.Contains(ip.Unmap())
 }

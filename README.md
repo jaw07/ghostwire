@@ -35,7 +35,7 @@ flowchart LR
 | Relay through a reachable node, hole punching | Working; tested across Linux NAT routers in containers |
 | Policy engine (CEL) | Working; observe-only by default; only the built-in rules are loaded |
 | Userspace mode (no TUN, no root) | Working |
-| Port forwarder (MAVLink), chat, local web GUI | Working |
+| Port forwards (TCP/UDP), chat, local web GUI | Working |
 | Behind a CDN (Cloudflare Tunnel), domain fronting | Working through Cloudflare; fronting only within one zone |
 
 Platforms run so far:
@@ -64,6 +64,7 @@ ghostwire init --mesh-name ops --listen :8443 --fec 4      # udp-obfs by default
 
 # 2. Start it
 ghostwire up -f
+ghostwire gui passwd                # optional: a login for the web UI at http://127.0.0.1:9999/
 
 # 3. Mint a one-time enrollment token against the running daemon
 ghostwire token create --role operator --expires 1h
@@ -83,6 +84,35 @@ ghostwire panic --wipe-all --force
 `init`, `up`, `join`, `enroll`, `status` and `token` read the config passphrase from `GHOSTWIRE_PASSPHRASE` or `GHOSTWIRE_PASSPHRASE_FILE` before prompting, so they run without a TTY.
 
 All nodes in a mesh must run the same build. A node on a build that predates the current transport handshake can enroll but cannot connect.
+
+### A drone link
+
+Three nodes: a relay with a public IP, the drone's companion computer, and the ground station.
+
+```mermaid
+flowchart LR
+    gcs["Ground station<br/>10.100.0.2"] <-->|"direct when the NATs allow it"| drone["Drone companion computer<br/>10.100.0.3"]
+    gcs <-->|"udp-obfs"| relay["Relay (VPS, public IP)<br/>10.100.0.1"]
+    drone <-->|"udp-obfs"| relay
+```
+
+```bash
+# Relay (VPS). Open 8443/tcp for enrollment, and 51820/udp and 7947/udp for the mesh.
+ghostwire init --mesh-name ops --listen :8443 --fec 4
+ghostwire up -f          # add --advertise-ip <public IP> if the VPS has a private address behind 1:1 NAT
+ghostwire token create --role operator --name gcs
+ghostwire token create --role operator --name drone-01
+
+# Ground station and drone, each with its own token
+ghostwire join --token gw_enroll_... --endpoint <public IP>:8443 --name drone-01
+ghostwire up -f
+```
+
+The ground station then talks to the drone at its mesh IP: telemetry at `10.100.0.3:14550`, video at `rtsp://10.100.0.3:8554/...`, and any payload port the same way. Traffic is WireGuard-encrypted end to end and every packet on the wire is masked by `udp-obfs`.
+
+The two ends connect directly when their NATs allow it and go through the relay otherwise. LTE and Starlink usually sit behind carrier NAT, so expect the relay path there and place the VPS between the two sites. If the ground station has a public IP or a forwarded port, it can be the admin node itself and no VPS is needed.
+
+A flight controller on a serial port needs something on the companion computer, such as `mavlink-router`, to put its traffic on a UDP or TCP port. A device on the drone's own LAN can be offered to the mesh with a [port forward](#port-forwards).
 
 ### Transport selection
 
@@ -465,29 +495,31 @@ ghostwire up -f --userspace --socks 127.0.0.1:1080 \
 
 Relaying and certificate renewal behave as in kernel mode. Anything that needs an interface does not work: `ping` to a mesh IP from the host, and applications that cannot use a SOCKS proxy or a forwarded port.
 
-## Port forwarder (MAVLink)
+## Port forwards
 
-A TCP/UDP forwarder for connecting a ground control station to a flight controller on another mesh node, managed from the GUI or its API. Nothing is configured on the flight-controller side.
+In kernel mode nothing needs forwarding: every node has a mesh IP, and any program reaches a service on another node at `mesh_ip:port`. A ground station connects to `10.100.0.2:5760` or opens `rtsp://10.100.0.2:8554/...` directly.
 
-```mermaid
-flowchart LR
-    gcs["QGroundControl"] -->|"localhost:14550"| link["Forwarder link<br/>on the GCS node"]
-    link -->|"mesh tunnel"| fc["Flight controller<br/>mesh_ip:5760 on the drone node"]
-```
+A forward copies a local TCP or UDP port to any `host:port`. It is for the cases the mesh IP does not cover:
+
+| Case | Forward |
+|---|---|
+| A node in userspace mode, where programs cannot route to mesh IPs | `ghostwire forward add telemetry --to 10.100.0.2:5760`, then connect to `127.0.0.1:5760` |
+| A device on a node's own LAN (camera, autopilot, payload) that other nodes should reach | On that node: `ghostwire forward add camera --listen 10.100.0.2:8554 --to 192.168.144.25:8554` |
+| A program that only connects to localhost | `ghostwire forward add name --to mesh_ip:port` |
 
 ```bash
-curl -X POST "http://127.0.0.1:9999/api/mavlink/links?token=..." \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"drone-1","protocol":"tcp","listen_addr":"127.0.0.1:14550","target_addr":"10.100.0.2:5760"}'
-curl "http://127.0.0.1:9999/api/mavlink/links?token=..."
-curl -X DELETE "http://127.0.0.1:9999/api/mavlink/links?token=...&name=drone-1"
+ghostwire forward add NAME --to HOST:PORT [--listen ADDR|PORT] [--udp]
+ghostwire forward list
+ghostwire forward remove NAME
 ```
 
-It forwards bytes and does not parse or validate MAVLink. The GUI's "Connect to Flight Controller" form listens on `0.0.0.0`, so anything that can reach that port on the GCS host can talk to the flight controller. The API accepts a loopback `listen_addr`. UDP links reply to whichever client sent last.
+`--listen` defaults to `127.0.0.1` and the target's port. Give an address to listen elsewhere, such as the node's mesh IP or `0.0.0.0`; anything that can reach that address can then use the forward. The web UI has the same controls under "Port forwards", and the API is `GET`, `POST` and `DELETE /api/forwards`.
+
+Forwards belong to the running daemon and are gone when it stops. Bytes are copied as they are; no protocol is parsed. A UDP forward replies to whichever client sent last. A node in userspace mode has no interface, so it cannot listen on its mesh IP with a forward; use `up --expose` for that.
 
 ## GUI and chat
 
-`ghostwire up` serves a web UI and API on `127.0.0.1:9999`. The UI provides peers, status, chat, forwarder links, and a disconnect button that shuts the daemon down.
+`ghostwire up` serves a web UI and API on `127.0.0.1:9999`. The UI provides peers, status, chat, port forwards, and a disconnect button that shuts the daemon down.
 
 The browser signs in with a username and password. Set them with `ghostwire gui passwd` (prompts; `--user NAME`), which stores a bcrypt hash in `gui-auth` in the config directory. A running daemon uses a new login at the next sign-in. A headless daemon can instead be given `GHOSTWIRE_GUI_USER` and `GHOSTWIRE_GUI_PASSWORD` in its environment. Sessions last 12 hours. Five failed attempts lock sign-in for 30 seconds. Until a login is set, nobody can sign in.
 
@@ -615,7 +647,7 @@ Config is YAML encrypted with age (scrypt work factor 2^18, about 256 MiB of RAM
 | `run.sh` | Two nodes behind separate Linux NAT routers, a public relay and an unprivileged userspace node: enrollment, relay, hole punching, fallback, renewal, userspace. `TRANSPORT=https-mimic OBFUSCATE=1` runs the `https-mimic` variant. CI runs it as the `nat-test` job. |
 | `lifecycle.sh` | 90-second certificates: renewal across lifetimes, restart inside and past the grace period, removal and revocation, re-enrollment, admin restart, policy enforcement. |
 | `transports.sh` | Every transport on one netem-shaped link, with RTP video in H.264 and H.265. |
-| `mavlink.sh` | A pymavlink flight controller and ground station through the port forwarder, over UDP and TCP links, clean and with loss. |
+| `mavlink.sh` | MAVLink (pymavlink at both ends) through UDP and TCP port forwards, clean and with loss. |
 | `demo.sh` | Not a test: a live four-node mesh with the web UI published on localhost. |
 
 ```bash

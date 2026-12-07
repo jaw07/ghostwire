@@ -52,7 +52,7 @@ docker exec -d gwn-py-relay python /mav/fc.py tcpin:10.100.0.1:5760
 
 # Forwarder links on the ground-station node, created through the local API.
 TOKEN=$(x node-a sed -n 2p $C/daemon-api)   # the API token for programs
-mk() { x node-a curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:9999/api/mavlink/links?token=$TOKEN" -H 'Content-Type: application/json' -d "$1"; }
+mk() { x node-a curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:9999/api/forwards?token=$TOKEN" -H 'Content-Type: application/json' -d "$1"; }
 echo "forwarder link udp: HTTP $(mk '{"name":"fc-udp","protocol":"udp","listen_addr":"127.0.0.1:14550","target_addr":"10.100.0.1:14550"}')   tcp: HTTP $(mk '{"name":"fc-tcp","protocol":"tcp","listen_addr":"127.0.0.1:5760","target_addr":"10.100.0.1:5760"}')"
 
 shape()   { for i in "$WANIF" "$LANIF"; do x gw-a tc qdisc replace dev "$i" root netem delay ${DELAY}ms loss "$1"% limit 10000; done; }
