@@ -528,6 +528,7 @@ func startDaemon(configDir string, foreground bool) error {
 		// expose it to the entire underlay network.
 		ListenAddr: "127.0.0.1:9999",
 		AutoOpen:   false,
+		AuthFile:   filepath.Join(configDir, gui.AuthFileName),
 	}
 	guiServer, guiErr := gui.New(guiCfg)
 	if guiErr != nil {
@@ -1211,19 +1212,22 @@ func startDaemon(configDir string, foreground bool) error {
 				},
 				enrollServer.RemovePeer,
 			)
-			// Persist the loopback API endpoint + token so `ghostwire token
-			// create` (and `kubectl exec`) can reach the daemon without the
-			// config passphrase.
-			apiInfo := fmt.Sprintf("http://%s\n%s\n", guiCfg.ListenAddr, guiServer.AuthToken())
-			daemonAPIPath := filepath.Join(configDir, "daemon-api")
-			if err := os.WriteFile(daemonAPIPath, []byte(apiInfo), 0600); err != nil {
-				fmt.Printf("Warning: could not write daemon-api file: %v\n", err)
-			}
-			// Don't leave the API token on disk after the daemon exits — the
-			// token is regenerated each run, so a stale file is both a dangling
-			// credential and a confusing source of auth failures.
-			defer os.Remove(daemonAPIPath)
 		}
+
+		// Persist the loopback API endpoint + token so the CLI (`token create`,
+		// `peer`) and scripts can reach the daemon without the config
+		// passphrase. Written on every node: the browser signs in with a
+		// username and password, so this file is the only place the API
+		// token appears.
+		apiInfo := fmt.Sprintf("http://%s\n%s\n", guiCfg.ListenAddr, guiServer.AuthToken())
+		daemonAPIPath := filepath.Join(configDir, "daemon-api")
+		if err := os.WriteFile(daemonAPIPath, []byte(apiInfo), 0600); err != nil {
+			fmt.Printf("Warning: could not write daemon-api file: %v\n", err)
+		}
+		// Don't leave the API token on disk after the daemon exits — the
+		// token is regenerated each run, so a stale file is both a dangling
+		// credential and a confusing source of auth failures.
+		defer os.Remove(daemonAPIPath)
 
 		// The daemon already owns the mesh lifecycle in this process, so there is
 		// no separate daemon to dial: /connect just reports state (onConnect nil),
@@ -1260,6 +1264,9 @@ func startDaemon(configDir string, foreground bool) error {
 		}()
 
 		fmt.Printf("  GUI available at: %s\n", guiServer.URL())
+		if !guiServer.LoginConfigured() {
+			fmt.Println("  No GUI login is set. Create one with: ghostwire gui passwd")
+		}
 		fmt.Println()
 		defer guiServer.Stop(context.Background())
 	}

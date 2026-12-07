@@ -299,17 +299,30 @@ func TestRelayEndToEnd(t *testing.T) {
 	clock := func() time.Time { return time.Now().Add(skew) }
 	ma := NewRouteMonitor(a.dev, false, relays, false)
 	mb := NewRouteMonitor(b.dev, false, relays, false)
-	ma.now, mb.now = clock, clock
+	mr := NewRouteMonitor(r.dev, true, relays, false)
+	ma.now, mb.now, mr.now = clock, clock, clock
 
 	// Both must first reach the relay directly.
+	// The relay's monitor runs too: it is what turns on keepalives towards
+	// nodes that connected to it, which is how they keep seeing it as up.
 	eventually(t, "A and B to connect to the relay", 20*time.Second, func() bool {
 		ma.Tick()
 		mb.Tick()
-		return ma.DirectAlive("r") && mb.DirectAlive("r")
+		mr.Tick()
+		return ma.DirectAlive("r") && mb.DirectAlive("r") && mr.DirectAlive("a") && mr.DirectAlive("b")
 	})
+
+	// (Checked against a monitor that has only just seen B, so the result
+	// does not depend on how long the nodes took to reach the relay.)
+	fresh := NewRouteMonitor(a.dev, false, relays, false)
+	fresh.Tick()
 	if pa, _ := a.dev.GetPeer("b"); pa.Via != "" {
 		t.Fatalf("B was relayed inside its grace period (via %q)", pa.Via)
 	}
+
+	time.Sleep(6 * time.Second) // a keepalive from the relay reaches each node
+	ma.Tick()
+	mb.Tick()
 
 	skew = linkGrace + time.Second
 	ma.Tick()

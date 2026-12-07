@@ -31,7 +31,7 @@ func TestServerURL(t *testing.T) {
 	})
 
 	url := s.URL()
-	expected := "http://127.0.0.1:9999/?token=test-token"
+	expected := "http://127.0.0.1:9999/" // the browser signs in; no token in the address
 	if url != expected {
 		t.Errorf("URL = %q, want %q", url, expected)
 	}

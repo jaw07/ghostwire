@@ -169,6 +169,7 @@
 
         <div class="actions">
             <button class="btn btn-danger" id="disconnect-btn" style="display: none;">Disconnect</button>
+            <button class="btn" id="logout-btn" style="margin-left: 8px; background: #222; color: #ccc;">Sign out</button>
         </div>
 
         <div id="error"></div>
@@ -178,10 +179,66 @@
         </footer>
     </div>
 
+    <div id="login-overlay" style="display: none; position: fixed; inset: 0; background: #0a0a0a; align-items: center; justify-content: center; z-index: 10;">
+        <form id="login-form" style="width: 320px; background: #111; border: 1px solid #222; border-radius: 10px; padding: 28px;">
+            <div style="font-size: 20px; font-weight: 600; color: #fff; margin-bottom: 20px;">ghostwire</div>
+            <label style="display: block; font-size: 12px; color: #888; margin-bottom: 4px;" for="login-user">Username</label>
+            <input id="login-user" autocomplete="username" autofocus required style="width: 100%; box-sizing: border-box; padding: 9px 10px; margin-bottom: 14px; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; color: #eee; font-size: 14px;">
+            <label style="display: block; font-size: 12px; color: #888; margin-bottom: 4px;" for="login-pass">Password</label>
+            <input id="login-pass" type="password" autocomplete="current-password" required style="width: 100%; box-sizing: border-box; padding: 9px 10px; margin-bottom: 18px; background: #0a0a0a; border: 1px solid #333; border-radius: 6px; color: #eee; font-size: 14px;">
+            <button class="btn btn-primary" type="submit" style="width: 100%;">Sign in</button>
+            <div id="login-note" style="font-size: 12px; color: #888; margin-top: 14px; min-height: 16px;"></div>
+        </form>
+    </div>
+
     <script>
-        const token = new URLSearchParams(window.location.search).get('token');
-        if (!token) {
-            document.body.innerHTML = '<div style="padding: 40px; text-align: center; color: #f87171;">Missing auth token</div>';
+        // All requests ride on the session cookie set at sign-in. A 401 from
+        // any of them means the session is gone: show the sign-in form again.
+        async function api(path, opts) {
+            const res = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts || {}));
+            if (res.status === 401) { showLogin(); throw new Error('signed out'); }
+            return res;
+        }
+
+        let started = false;
+        async function showLogin(message) {
+            const overlay = document.getElementById('login-overlay');
+            if (overlay.style.display === 'flex' && !message) return;
+            overlay.style.display = 'flex';
+            const note = document.getElementById('login-note');
+            note.style.color = message ? '#f87171' : '#888';
+            if (message) { note.textContent = message; return; }
+            try {
+                const s = await (await fetch('/api/session', { credentials: 'same-origin' })).json();
+                note.textContent = s.configured ? '' :
+                    'No login has been set on this node. Run "ghostwire gui passwd" on it, then sign in.';
+            } catch (e) { note.textContent = ''; }
+        }
+
+        async function signIn(ev) {
+            ev.preventDefault();
+            const body = JSON.stringify({
+                username: document.getElementById('login-user').value,
+                password: document.getElementById('login-pass').value,
+            });
+            try {
+                const res = await fetch('/api/login', { method: 'POST', credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' }, body });
+                if (!res.ok) {
+                    const e = await res.json().catch(() => ({}));
+                    showLogin(e.error || 'Sign-in failed');
+                    return;
+                }
+            } catch (e) { showLogin('Could not reach the daemon'); return; }
+            document.getElementById('login-pass').value = '';
+            document.getElementById('login-overlay').style.display = 'none';
+            start();
+        }
+
+        async function signOut() {
+            await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' });
+            if (ws) { ws.onclose = null; ws.close(); ws = null; }
+            showLogin();
         }
 
         let ws = null;
@@ -266,7 +323,7 @@
 
         async function fetchStatus() {
             try {
-                const res = await fetch('/api/status?token=' + token);
+                const res = await api('/api/status');
                 if (res.ok) {
                     updateStatus(await res.json());
                 }
@@ -277,7 +334,7 @@
 
         async function fetchPeers() {
             try {
-                const res = await fetch('/api/peers?token=' + token);
+                const res = await api('/api/peers');
                 if (res.ok) {
                     updatePeers(await res.json());
                 }
@@ -288,7 +345,7 @@
 
         function connectWebSocket() {
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            ws = new WebSocket(`${protocol}//${window.location.host}/ws?token=${token}`);
+            ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
 
             ws.onopen = () => {
                 console.log('WebSocket connected');
@@ -313,7 +370,10 @@
             ws.onclose = () => {
                 console.log('WebSocket disconnected');
                 if (reconnectTimeout) clearTimeout(reconnectTimeout);
-                reconnectTimeout = setTimeout(connectWebSocket, 2000);
+                reconnectTimeout = setTimeout(() => {
+                    // Not while signed out: the server would only refuse it.
+                    if (document.getElementById('login-overlay').style.display !== 'flex') connectWebSocket();
+                }, 2000);
             };
 
             ws.onerror = (e) => {
@@ -323,7 +383,7 @@
 
         document.getElementById('disconnect-btn').onclick = async () => {
             try {
-                const res = await fetch('/api/disconnect?token=' + token, { method: 'POST' });
+                const res = await api('/api/disconnect', { method: 'POST' });
                 if (!res.ok) throw new Error('Disconnect failed');
             } catch (e) {
                 showError('Failed to disconnect: ' + e.message);
@@ -348,7 +408,7 @@
             const text = input.value.trim();
             if (!text) return;
             try {
-                await fetch('/api/chat?token=' + token, {
+                await api('/api/chat', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ text })
@@ -365,7 +425,7 @@
 
         async function fetchChat() {
             try {
-                const res = await fetch('/api/chat?token=' + token);
+                const res = await api('/api/chat');
                 if (res.ok) {
                     const msgs = await res.json();
                     const container = document.getElementById('chat-messages');
@@ -448,7 +508,7 @@
             const listen = '0.0.0.0:' + gcsPort;
 
             try {
-                const res = await fetch('/api/mavlink/links?token=' + token, {
+                const res = await api('/api/mavlink/links', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ name, protocol, listen_addr: listen, target_addr: target })
@@ -468,7 +528,7 @@
 
         async function deleteMAVLink(name) {
             try {
-                await fetch('/api/mavlink/links?token=' + token + '&name=' + encodeURIComponent(name), { method: 'DELETE' });
+                await api('/api/mavlink/links?name=' + encodeURIComponent(name), { method: 'DELETE' });
                 fetchMAVLinkLinks();
             } catch (e) {
                 console.error('Failed to delete MAVLink link:', e);
@@ -477,24 +537,30 @@
 
         async function fetchMAVLinkLinks() {
             try {
-                const res = await fetch('/api/mavlink/links?token=' + token);
+                const res = await api('/api/mavlink/links');
                 if (res.ok) updateMAVLinkLinks(await res.json());
             } catch (e) {}
         }
 
-        // Initial fetch
-        fetchStatus();
-        fetchPeers();
-        fetchChat();
-        fetchMAVLinkLinks();
+        function start() {
+            fetchStatus();
+            fetchPeers();
+            fetchChat();
+            fetchMAVLinkLinks();
+            connectWebSocket();   // real-time updates
+            if (started) return;
+            started = true;
+            // Periodic refresh as fallback
+            setInterval(() => { if (document.getElementById('login-overlay').style.display !== 'flex') fetchStatus(); }, 5000);
+            setInterval(() => { if (document.getElementById('login-overlay').style.display !== 'flex') fetchPeers(); }, 5000);
+            setInterval(() => { if (document.getElementById('login-overlay').style.display !== 'flex') fetchMAVLinkLinks(); }, 3000);
+        }
 
-        // Connect WebSocket for real-time updates
-        connectWebSocket();
-
-        // Periodic refresh as fallback
-        setInterval(fetchStatus, 5000);
-        setInterval(fetchPeers, 5000);
-        setInterval(fetchMAVLinkLinks, 3000);
+        document.getElementById('login-form').addEventListener('submit', signIn);
+        document.getElementById('logout-btn').addEventListener('click', signOut);
+        fetch('/api/session', { credentials: 'same-origin' }).then(r => r.json())
+            .then(s => { if (s.authenticated) start(); else showLogin(); })
+            .catch(() => showLogin());
     </script>
 </body>
 </html>

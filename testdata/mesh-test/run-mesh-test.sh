@@ -63,7 +63,7 @@ done
 log "=== Phase 2: Initialize mesh on admin node ==="
 # ============================================================
 
-printf '%s\n%s\n' "$PASSPHRASE" "$PASSPHRASE" | run_admin ghostwire init \
+printf '%s\n%s\n' "$PASSPHRASE" "$PASSPHRASE" | run_admin ghostwire init --transport https-mimic \
     --mesh-name "$MESH_NAME" \
     --output /etc/ghostwire \
     --subnet "10.99.0.0/16" \
